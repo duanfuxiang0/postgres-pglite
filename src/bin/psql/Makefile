@@ -66,7 +66,9 @@ install: all installdirs
 	$(INSTALL_PROGRAM) psql$(X) '$(DESTDIR)$(bindir)/psql$(X)'
 	$(INSTALL_DATA) $(srcdir)/psqlrc.sample '$(DESTDIR)$(datadir)/psqlrc.sample'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) psql.wasm '$(DESTDIR)$(bindir)/psql.wasm'
+endif
 endif
 
 installdirs:

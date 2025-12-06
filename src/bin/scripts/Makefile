@@ -42,6 +42,7 @@ install: all installdirs
 	$(INSTALL_PROGRAM) reindexdb$(X)  '$(DESTDIR)$(bindir)'/reindexdb$(X)
 	$(INSTALL_PROGRAM) pg_isready$(X) '$(DESTDIR)$(bindir)'/pg_isready$(X)
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) createdb.wasm   '$(DESTDIR)$(bindir)'/createdb.wasm
 	$(INSTALL_PROGRAM) dropdb.wasm     '$(DESTDIR)$(bindir)'/dropdb.wasm
 	$(INSTALL_PROGRAM) createuser.wasm '$(DESTDIR)$(bindir)'/createuser.wasm
@@ -50,6 +51,7 @@ ifeq ($(PORTNAME), emscripten)
 	$(INSTALL_PROGRAM) vacuumdb.wasm   '$(DESTDIR)$(bindir)'/vacuumdb.wasm
 	$(INSTALL_PROGRAM) reindexdb.wasm  '$(DESTDIR)$(bindir)'/reindexdb.wasm
 	$(INSTALL_PROGRAM) pg_isready.wasm '$(DESTDIR)$(bindir)'/pg_isready.wasm
+endif
 endif
 
 installdirs:

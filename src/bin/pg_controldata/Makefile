@@ -27,7 +27,9 @@ pg_controldata: $(OBJS) | submake-libpgport
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_controldata$(X) '$(DESTDIR)$(bindir)/pg_controldata$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_controldata.wasm '$(DESTDIR)$(bindir)/pg_controldata.wasm'
+endif
 endif
 
 installdirs:

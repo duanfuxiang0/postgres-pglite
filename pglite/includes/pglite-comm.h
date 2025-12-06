@@ -3,8 +3,9 @@
 #ifndef PGLITE_COMM_H
 #define PGLITE_COMM_H
 
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) && !defined(PGLITE_NATIVE_BUILD)
 #include <emscripten/emscripten.h>
+#define PGLITE_USE_DUMMY_SOCKETS 1
 #else
 #define EMSCRIPTEN_KEEPALIVE
 // TODO: an include for libpglite
@@ -32,6 +33,8 @@ pgl_set_rw_cbs(pglite_read_t read_cb, pglite_write_t write_cb) {
     pglite_read = read_cb;
     pglite_write = write_cb;
 }
+
+#if defined(PGLITE_USE_DUMMY_SOCKETS)
 
 int fcntl(int __fd, int __cmd, ...) {
 	// dummy 
@@ -82,6 +85,8 @@ int poll(struct pollfd fds[], ssize_t nfds, int timeout) {
 		// dummy
 		return nfds;
 	}
+
+#endif /* PGLITE_USE_DUMMY_SOCKETS */
 
 #endif
 

@@ -31,7 +31,9 @@ pg_verifybackup: $(OBJS) | submake-libpq submake-libpgport submake-libpgfeutils
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_verifybackup$(X) '$(DESTDIR)$(bindir)/pg_verifybackup$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_verifybackup.wasm '$(DESTDIR)$(bindir)/pg_verifybackup.wasm'
+endif
 endif
 
 installdirs:

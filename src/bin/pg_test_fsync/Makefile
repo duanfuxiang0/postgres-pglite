@@ -19,7 +19,9 @@ pg_test_fsync: $(OBJS) | submake-libpgport
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_test_fsync$(X) '$(DESTDIR)$(bindir)/pg_test_fsync$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_test_fsync.wasm '$(DESTDIR)$(bindir)/pg_test_fsync.wasm'
+endif
 endif
 
 installdirs:

@@ -19,7 +19,9 @@ pg_archivecleanup: $(OBJS) | submake-libpgport
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_archivecleanup$(X) '$(DESTDIR)$(bindir)/pg_archivecleanup$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_archivecleanup.wasm '$(DESTDIR)$(bindir)/pg_archivecleanup.wasm'
+endif
 endif
 
 installdirs:

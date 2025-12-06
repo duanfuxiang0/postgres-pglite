@@ -13,7 +13,7 @@ subdir = src/backend/utils
 top_builddir = ../../..
 include $(top_builddir)/src/Makefile.global
 
-OBJS        = fmgrtab.o
+OBJS        = fmgrtab.o pglite_proto_hook.o
 SUBDIRS     = \
 	activity \
 	adt \

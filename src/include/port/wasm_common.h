@@ -110,7 +110,10 @@ wasm_OpenPipeStream(const char *command, const char *mode) {
     const char *prefix = getenv("PGSYSCONFDIR");
     const char *locale = "/locale";
     char *localefile = malloc( strlen(prefix) + strlen(locale) + 1 );
-    localefile = strcat(prefix,locale);
+    if (localefile) {
+        strcpy(localefile, prefix);
+        strcat(localefile, locale);
+    }
 #if PGDEBUG
     fprintf(stderr, "# 232:%s: OpenPipeStream(command=%s, mode=%s)\n#\tredirected to %s\n", __FILE__, command, mode, localefile);
 #endif

@@ -34,7 +34,9 @@ pg_amcheck: $(OBJS) | submake-libpq submake-libpgport submake-libpgfeutils
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_amcheck$(X) '$(DESTDIR)$(bindir)/pg_amcheck$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_amcheck.wasm '$(DESTDIR)$(bindir)/pg_amcheck.wasm'
+endif
 endif
 
 installdirs:

@@ -1040,7 +1040,7 @@ write_version_file(const char *extrapath)
 	if (fprintf(version_file, "%s\n", PG_MAJORVERSION) < 0 ||
 		fclose(version_file))
 		pg_fatal("could not write file \"%s\": %m", path);
-	free(path);
+	pfree(path);
 }
 
 /*
@@ -1059,7 +1059,7 @@ set_null_conf(void)
 		pg_fatal("could not open file \"%s\" for writing: %m", path);
 	if (fclose(conf_file))
 		pg_fatal("could not write file \"%s\": %m", path);
-	free(path);
+	pfree(path);
 }
 
 /*
@@ -3030,7 +3030,7 @@ create_xlog_or_symlink(void)
 					 subdirloc);
 	}
 
-	free(subdirloc);
+	pfree(subdirloc);
 }
 
 
@@ -3085,7 +3085,7 @@ initialize_data_directory(void)
 		if (mkdir(path, pg_dir_create_mode) < 0)
 			pg_fatal("could not create directory \"%s\": %m", path);
 
-		free(path);
+		pfree(path);
 	}
 
 	check_ok();
@@ -3163,8 +3163,8 @@ initialize_data_directory(void)
 /* pglite entry point */
 #if defined(PGL_INITDB_MAIN)
 extern void MemoryContextInit(void);
-extern volatile char *PREFIX;
-extern volatile char *PGDATA;
+extern const char *PREFIX;
+extern const char *PGDATA;
 extern char tmpstr[];
 char * strcat_alloc(const char *head, const char *tail);
 void strconcat(char*p, const char *head, const char *tail);
@@ -3175,15 +3175,15 @@ pgl_initdb_main() {
     char *pwfile = NULL;
     char *pgdata = NULL;
 
-    strconcat(tmpstr, "--pwfile=", PREFIX);
+    strconcat(tmpstr, "--pwfile=", (const char *)PREFIX);
     pwfile = strcat_alloc(tmpstr, "/password");
 
 
-    strconcat(tmpstr, "--pwfile=", PREFIX);
-    pgdata = strcat_alloc("--pgdata=", PGDATA);
+    strconcat(tmpstr, "--pwfile=", (const char *)PREFIX);
+    pgdata = strcat_alloc("--pgdata=", (const char *)PGDATA);
 
     char *argv[] = {
-        strcat_alloc(PREFIX,"/bin/initdb"),
+        strcat_alloc((const char *)PREFIX,"/bin/initdb"),
     //    "--no-clean",
         "--wal-segsize=1",
         "--allow-group-access", "--no-sync",

@@ -7,10 +7,10 @@
 # final output folder
 INSTALL_FOLDER=${INSTALL_FOLDER:-"/install/pglite"}
 
-PGLITE_BASE_CFLAGS="-D__PGLITE__"
+PGLITE_BASE_CFLAGS="-D__PGLITE__ -DPGLITE_NATIVE_BUILD"
 
-# build with optimizations by default aka release
-PGLITE_CFLAGS="$PGLITE_BASE_CFLAGS -O2"
+# build with optimizations by default aka release (keep debug symbols)
+PGLITE_CFLAGS="$PGLITE_BASE_CFLAGS -g"
 if [ "$DEBUG" = true ]
 then
     echo "pglite: building debug version."
@@ -41,27 +41,32 @@ fi
 
 # Step 1: configure the project
 if [ "$RUN_CONFIGURE" = true ]; then
+    LDFLAGS_SL="-shared" \
     CFLAGS="${PGLITE_CFLAGS} -fpic -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types" ./configure --disable-spinlocks --disable-largefile --without-llvm --without-pam --with-openssl=no --without-readline --without-icu --with-includes=$INSTALL_PREFIX/include:$INSTALL_PREFIX/include/libxml2:$(pwd)/pglite/includes --with-libraries=$INSTALL_PREFIX/lib --with-uuid=ossp --with-zlib --with-libxml --with-libxslt --with-template=emscripten --prefix=$INSTALL_FOLDER || { echo 'error: emconfigure failed' ; exit 11; }
 else
     echo "Warning: configure has not been run because RUN_CONFIGURE=${RUN_CONFIGURE}"
 fi
 
-# Step 2: make and install all except pglite
-make PORTNAME=emscripten -j || { echo 'error: make PORTNAME=emscripten -j' ; exit 21; }
-make PORTNAME=emscripten install || { echo 'error: make PORTNAME=emscripten install' ; exit 22; }
+# Step 2: Clean up broken symlinks and stamps from previous builds
+echo "pglite: Cleaning up broken symlinks and header stamps..."
+rm -f src/include/utils/header-stamp src/include/nodes/header-stamp src/include/storage/header-stamp
+find src/include -type l ! -exec test -e {} \; -delete 2>/dev/null || true
 
-# Step 3.1: make all contrib extensions - do not install
-make PORTNAME=emscripten -C contrib/ -j || { echo 'error: make PORTNAME=emscripten -C contrib/ -j' ; exit 31; }
-# Step 3.2: make dist contrib extensions - this will create an archive for each extension
-make PORTNAME=emscripten -C contrib/ dist || { echo 'error: make PORTNAME=emscripten -C contrib/ dist' ; exit 32; }
-# the above will also create a file with the imports that each extension needs - we pass these as input in the next step for emscripten to keep alive
+# Step 3: Generate required headers first
+echo "pglite: Generating required headers..."
+make -C src/backend generated-headers || { echo 'error: failed to generate headers' ; exit 20; }
 
-# Step 4: make and dist other extensions
-make OPTFLAGS="" PORTNAME=emscripten -j -C pglite || { echo 'error: make OPTFLAGS="" PORTNAME=emscripten -j -C pglite' ; exit 41; }
-make OPTFLAGS="" PORTNAME=emscripten -C pglite/ dist || { echo 'error: make OPTFLAGS="" PORTNAME=emscripten -C pglite/ dist ' ; exit 42; }
+# Step 4: make and install all except pglite
+PGLITE_BUILD_MODE=so make PORTNAME=emscripten -j || { echo 'error: make PORTNAME=emscripten -j' ; exit 21; }
+PGLITE_BUILD_MODE=so make PORTNAME=emscripten install || { echo 'error: make PORTNAME=emscripten install' ; exit 22; }
+
+# NOTE: For the native libpglite.so build we do not need contrib or extra
+# pglite extensions tarballs, and they pull in extra toolchain requirements
+# (xml2-config, pg_config, LLVM_NM, etc.).  We therefore skip Steps 3 and 4
+# from the WASM build pipeline here and go straight to building the core .so.
 
 # Step 5: make and install libpglite.so
-PGROOT=/install/pglite
+PGROOT="${INSTALL_FOLDER}"
 
 PGLITE_EMSCRIPTEN_FLAGS="-shared -o pglite.so"
-PGLITE_CFLAGS="$PGLITE_CFLAGS $PGLITE_EMSCRIPTEN_FLAGS" make PORTNAME=emscripten -j -C src/backend/ install-pglite || { echo 'make OPTFLAGS="" PORTNAME=emscripten -j -C pglite' ; exit 51; }
+PGLITE_BUILD_MODE=so PGLITE_CFLAGS="$PGLITE_CFLAGS $PGLITE_EMSCRIPTEN_FLAGS" make PORTNAME=emscripten -j -C src/backend/ install-pglite || { echo 'make OPTFLAGS="" PORTNAME=emscripten -j -C pglite' ; exit 51; }

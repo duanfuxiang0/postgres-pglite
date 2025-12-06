@@ -16,6 +16,13 @@ subdir = src/backend
 top_builddir = ../..
 include $(top_builddir)/src/Makefile.global
 
+ifeq ($(PORTNAME), emscripten)
+# For the emscripten port we always want to drive linking via the C compiler
+# (gcc/emcc), not the raw linker, so that flags like -Wl,--as-needed are
+# interpreted correctly.
+LD = $(CC)
+endif
+
 SUBDIRS = access archive backup bootstrap catalog parser commands executor \
 	foreign lib libpq \
 	main nodes optimizer partitioning port postmaster \
@@ -78,32 +85,47 @@ LIBPGCORE ?= libpgcore.a # pglite specific
 LIBPGMAIN = libpgmain.a # pglite specific
 PGCORE = $(top_builddir)/src/common/libpgcommon_srv.a $(top_builddir)/src/port/libpgport_srv.a $(LIBPOSTGRES) # all postgres specific
 PGMAIN = main/main.o tcop/postgres.o
-PGLITE_MAIN = pglite-wasm/pg_main.c
+PGLITE_WASM_DIR = pglite-wasm
+PGLITE_NATIVE_DIR = pglite-native
+# Use native stub for libpglite.so builds, WASM version for emscripten builds
+ifeq ($(PGLITE_BUILD_MODE),so)
+PGLITE_MAIN = $(PGLITE_NATIVE_DIR)/pg_main.c
+else
+PGLITE_MAIN = $(PGLITE_WASM_DIR)/pg_main.c
+endif
 postgres-pglite: $(OBJS)
 	$(AR) rcs $(LIBPGMAIN) $(PGMAIN)
 	$(AR) rcs $(LIBPOSTGRES) $(filter-out $(PGMAIN),$(call expand_subsys,$(ONLYOBJS)))
 	$(CC) -r -o $(top_builddir)/libpgcore.o -Wl,--whole-archive $(PGCORE)
 	$(AR) rcs $(LIBPGCORE) $(top_builddir)/libpgcore.o
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(LD) $(MAIN_MODULE) $(LDFLAGS) -o $@$(X) $(LIBPGCORE) $(LIBPGMAIN) $(LIBS)
+endif
 
 # Extensions use functions from the core PG. These need to be exported by the emscripten compiler.
 # The following target gathers all extension imports + the default ones (included.pglite.imports),
 # excludes the one in excluded.pglite.imports and adds a leading _ to each.
+ifneq ($(PGLITE_BUILD_MODE),so)
 pglite-exported-functions: postgres-pglite
 	$(MKDIR_P) '$(emscripten_imports_dir)'
-	cat $(top_builddir)/pglite-wasm/excluded.*.imports $(top_builddir)/src/interfaces/libpq/exports.list $(LIB_EXPORTS_DIR)/libossp-uuid.exports | sort -u > '$(top_builddir)/pglite-wasm/excluded.imports'
-	cat $(DESTDIR)$(emscripten_extension_imports_dir)/*.imports '$(top_builddir)/pglite-wasm/included.pglite.imports' | \
+	cat $(top_builddir)/$(PGLITE_WASM_DIR)/excluded.*.imports $(top_builddir)/src/interfaces/libpq/exports.list $(LIB_EXPORTS_DIR)/libossp-uuid.exports | sort -u > '$(top_builddir)/$(PGLITE_WASM_DIR)/excluded.imports'
+	cat $(DESTDIR)$(emscripten_extension_imports_dir)/*.imports '$(top_builddir)/$(PGLITE_WASM_DIR)/included.pglite.imports' | \
 	sort -u | \
-	grep -Fvx -f '$(top_builddir)/pglite-wasm/excluded.imports' | \
+	grep -Fvx -f '$(top_builddir)/$(PGLITE_WASM_DIR)/excluded.imports' | \
 	sed 's/^/_/' \
 	> '$(emscripten_imports_dir)/exported_functions.txt'
 
 pglite: pglite-exported-functions
+else
+# Native libpglite.so build: we still need the static libraries (libpgcore.a, etc.)
+# but we skip the exported-functions metadata generation
+pglite: postgres-pglite
+endif
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(top_builddir)/src/include -I$(top_builddir)/src/ -I$(top_builddir)/src/interfaces/libpq -o pglite.o -c $(top_builddir)/$(PGLITE_MAIN) -Wno-incompatible-pointer-types-discards-qualifiers
 	$(CC) \
 	$(PGLITE_CFLAGS) \
-	-fPIC -ferror-limit=1 \
-	-Wno-unused-command-line-argument -Wno-unreachable-code-fallthrough -Wno-unused-function -Wno-invalid-noreturn -Wno-declaration-after-statement \
+	-fPIC \
+	-Wno-unused-function -Wno-declaration-after-statement \
     -I./src/include -I./src/ -I./src/interfaces/libpq \
     -L/install/libs/lib -L$(top_builddir) -L$(top_builddir)/src/interfaces/libpq/ -L. \
     pglite.o \
@@ -225,9 +247,12 @@ ifeq ($(MAKE_DLL), true)
 endif
 endif
 ifeq ($(PORTNAME), emscripten)
+# Skip installing static libraries in native libpglite.so build mode
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_DATA) $(LIBPOSTGRES) '$(DESTDIR)$(libdir)/libpostgres.a'
 	$(INSTALL_DATA) $(LIBPGCORE) '$(DESTDIR)$(libdir)/libpgcore.a'
 	$(INSTALL_DATA) $(LIBPGMAIN) '$(DESTDIR)$(libdir)/libpgmain.a'
+endif
 endif
 	$(MAKE) -C catalog install-data
 	$(MAKE) -C tsearch install-data
@@ -250,7 +275,12 @@ ifeq ($(MAKE_EXPORTS), true)
 	$(INSTALL_PROGRAM) $(MKLDEXPORT) '$(DESTDIR)$(pgxsdir)/$(MKLDEXPORT_DIR)/mkldexport.sh'
 endif
 ifeq ($(PORTNAME), emscripten)
+# 在 emscripten 端口下：
+# - wasm 构建会生成 postgres.wasm，需要一起安装
+# - libpglite 原生构建不会生成 postgres.wasm，此时应跳过安装以避免报错
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) postgres.wasm '$(DESTDIR)$(bindir)/postgres.wasm'
+endif
 endif
 
 .PHONY: install-bin
@@ -273,11 +303,19 @@ ifeq ($(MAKE_EXPORTS), true)
 endif
 
 ifeq ($(PORTNAME), emscripten)
+# wasm 构建：安装 HTML/JS/WASM bundle
+ifneq ($(PGLITE_BUILD_MODE),so)
 install-pglite: pglite
 	$(INSTALL_PROGRAM) pglite.html '$(DESTDIR)$(bindir)/pglite.html'
 	$(INSTALL_PROGRAM) pglite.wasm '$(DESTDIR)$(bindir)/pglite.wasm'
 	$(INSTALL_PROGRAM) pglite.js '$(DESTDIR)$(bindir)/pglite.js'
 	$(INSTALL_PROGRAM) pglite.data '$(DESTDIR)$(bindir)/pglite.data'
+else
+# libpglite 原生构建：pglite 目标会生成 pglite.so，这里安装到 libdir
+install-pglite: pglite
+	$(MKDIR_P) '$(DESTDIR)$(libdir)'
+	$(INSTALL_PROGRAM) pglite.so '$(DESTDIR)$(libdir)/pglite.so'
+endif
 endif
 
 .PHONY: install-pglite

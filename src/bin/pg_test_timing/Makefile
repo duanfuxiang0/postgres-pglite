@@ -19,7 +19,9 @@ pg_test_timing: $(OBJS) | submake-libpgport
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_test_timing$(X) '$(DESTDIR)$(bindir)/pg_test_timing$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_test_timing.wasm '$(DESTDIR)$(bindir)/pg_test_timing.wasm'
+endif
 endif
 
 installdirs:

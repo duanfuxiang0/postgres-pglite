@@ -32,7 +32,9 @@ pg_walsummary: $(OBJS) | submake-libpgport submake-libpgfeutils
 install: all installdirs
 	$(INSTALL_PROGRAM) pg_walsummary$(X) '$(DESTDIR)$(bindir)/pg_walsummary$(X)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) pg_walsummary.wasm '$(DESTDIR)$(bindir)/pg_walsummary.wasm'
+endif
 endif
 
 installdirs:

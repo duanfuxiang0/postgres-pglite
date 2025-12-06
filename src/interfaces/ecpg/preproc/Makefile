@@ -84,7 +84,9 @@ keywords.o: $(top_srcdir)/src/include/parser/kwlist.h
 install: all installdirs
 	$(INSTALL_PROGRAM) ecpg$(X) '$(DESTDIR)$(bindir)'
 ifeq ($(PORTNAME), emscripten)
+ifneq ($(PGLITE_BUILD_MODE),so)
 	$(INSTALL_PROGRAM) ecpg.wasm '$(DESTDIR)$(bindir)/ecpg.wasm'
+endif
 endif
 
 installdirs:

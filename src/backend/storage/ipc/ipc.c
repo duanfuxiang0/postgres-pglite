@@ -334,9 +334,22 @@ if (code!=66){
 static void
 atexit_callback(void)
 {
+#if defined(__PGLITE__)
+	/*
+	 * In pglite (__PGLITE__) 模式下，我们已经通过显式的 proc_exit(66)
+	 * 走过一轮“软关闭”，这里的 atexit 再走一遍完整的 proc_exit_prepare/shmem_exit
+	 * 会重复触发 ShutdownXLOG/Checkpoint，且可能在 PG_exception_stack 仍指向
+	 * 单用户主循环的 sigsetjmp 帧时抛 ERROR，从而走到 pg_re_throw/siglongjmp，
+	 * 与 glibc 的 __longjmp_chk 冲突导致 abort。
+	 *
+	 * 因为进程本身马上要退出，这里直接返回，避免第二次 Postgres 层面的退出流程。
+	 */
+	return;
+#else
 	/* Clean up everything that must be cleaned up */
 	/* ... too bad we don't know the real exit code ... */
 	proc_exit_prepare(-1);
+#endif
 }
 
 /* ----------------------------------------------------------------
