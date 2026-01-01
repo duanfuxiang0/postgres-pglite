@@ -16,7 +16,7 @@ LDFLAGS ?=
 LDFLAGS += -L$(PGLITE_LIBDIR) -ldl -rdynamic -Wl,-rpath,$(PGLITE_LIBDIR)
 
 .RECIPEPREFIX = >
-TEST_BINS = test_sql_minimal test_pglite_capi
+TEST_BINS = test_sql_minimal test_pglite_capi perf_test
 
 .PHONY: all clean test_minimal help
 
@@ -26,6 +26,9 @@ test_sql_minimal: test_sql_minimal.c $(PGLITE_SO)
 >$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 test_pglite_capi: test_pglite_capi.c $(PGLITE_SO)
+>$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) $(PGLITE_SO) -lxslt -lxml2 -lz -lm
+
+perf_test: perf_test.c $(PGLITE_SO)
 >$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) $(PGLITE_SO) -lxslt -lxml2 -lz -lm
 
 $(PGLITE_SO):

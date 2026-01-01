@@ -1,0 +1,5 @@
+# Compiled binaries
+test_sql_minimal
+test_pglite_capi
+perf_test
+perf_simple
