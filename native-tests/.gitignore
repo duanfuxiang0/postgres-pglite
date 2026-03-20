@@ -1,0 +1,17 @@
+# Compiled test binaries
+t_api_surface
+t_hook_guard
+t_smoke
+t_prepare_execute
+t_multi_result_sets
+t_session_identity
+t_large_resultset
+t_exec_error
+t_initdb_pipe_security
+t_exec_callback_abort
+t_txn_rollback
+t_nulls_and_types
+t_reentrant_exec_rejected
+
+# Object files
+*.o
