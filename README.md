@@ -11,6 +11,33 @@ and functions.  This distribution also contains C language bindings.
 
 Copyright and license information can be found in the file COPYRIGHT.
 
+Simple `pglite-native` Overview
+-------------------------------
+
+This repository also carries a native embedded build target named
+`pglite-native`. It packages the PostgreSQL backend into a shared library
+for single-process use, with the main output installed at:
+
+- `dist/lib/pglite.so`
+- public C API header: `pglite/includes/pglite.h`
+
+Typical native workflow:
+
+```bash
+./build.sh
+```
+
+Useful variants:
+
+```bash
+./build.sh build    # build only
+./build.sh test     # run native tests
+DEBUG=true ./build.sh
+```
+
+The native test suite lives in `native-tests/` and exercises the exported
+`libpglite.so` C API.
+
 General documentation about this version of PostgreSQL can be found at
 <https://www.postgresql.org/docs/17/>.  In particular, information
 about building PostgreSQL from the source code can be found at

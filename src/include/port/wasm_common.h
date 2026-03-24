@@ -3,6 +3,9 @@
 #include <stdio.h> // for FILE
 
 #include <stdlib.h> // for abort
+#include <string.h>
+#include <strings.h>
+#include <stdbool.h>
 
 #define WAIT_USE_POLL 1
 
@@ -40,6 +43,13 @@
 #define PGDLLIMPORT
 #define PG_FORCE_DISABLE_INLINE
 
+#if defined(PGLITE_NATIVE_BUILD)
+#define PGLITE_NATIVE_DSM_OPTS \
+		"-c", "dynamic_shared_memory_type=mmap",\
+		"-c", "min_dynamic_shared_memory=64MB",
+#else
+#define PGLITE_NATIVE_DSM_OPTS
+#endif
 
 #define WASM_PGOPTS \
         "-c", "log_checkpoints=false",\
@@ -52,6 +62,7 @@
         "-c", "synchronous_commit=on",\
         "-c", "wal_buffers=4MB",\
         "-c", "min_wal_size=80MB",\
+		PGLITE_NATIVE_DSM_OPTS\
         "-c", "shared_buffers=128MB"
 
 // we want client and server in the same lib for now.
@@ -60,8 +71,23 @@ extern const char *progname;
 #endif
 
 // exported in ./src/fe_utils/string_utils.c
-#include <stdbool.h>
 extern PGDLLIMPORT bool fe_utils_quote_all_identifiers;
+
+static inline bool
+pglite_debug_enabled_runtime(void)
+{
+	const char *value = getenv("PGLITE_DEBUG");
+
+	if (value == NULL ||
+		value[0] == '\0' ||
+		strcmp(value, "0") == 0 ||
+		strcasecmp(value, "false") == 0 ||
+		strcasecmp(value, "off") == 0 ||
+		strcasecmp(value, "no") == 0)
+		return false;
+
+	return true;
+}
 
 extern int	pg_char_to_encoding_private(const char *name);
 extern const char *pg_encoding_to_char_private(int encoding);
@@ -162,7 +188,9 @@ wasm_OpenPipeStream(const char *command, const char *mode) {
 
 int
 shmctl (int __shmid, int __cmd, struct shmid_ds *__buf) {
-	printf("FIXME: int shmctl (int __shmid=%d, int __cmd=%d, struct shmid_ds *__buf=%p)\n", __shmid, __cmd, __buf);
+	if (pglite_debug_enabled_runtime())
+		printf("FIXME: int shmctl (int __shmid=%d, int __cmd=%d, struct shmid_ds *__buf=%p)\n",
+			   __shmid, __cmd, __buf);
 	return 0;
 }
 
@@ -174,13 +202,17 @@ volatile key_t FAKE_KEY = 0;
 // extern int shmget (key_t __key, size_t __size, int __shmflg);
 int
 shmget (key_t __key, size_t __size, int __shmflg) {
-	printf("# FIXING: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d) pagesize default=%d\n", __key, __size, __shmflg, getpagesize());
+	if (pglite_debug_enabled_runtime())
+		printf("# FIXING: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d) pagesize default=%d\n",
+			   __key, __size, __shmflg, getpagesize());
     if (!FAKE_KEY) {
     	FAKE_SHM =  malloc(__size);
         FAKE_KEY = 666;
         return (int)FAKE_KEY;
     } else {
-    	printf("# ERROR: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d)\n", __key, __size, __shmflg);
+    	if (pglite_debug_enabled_runtime())
+			printf("# ERROR: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d)\n",
+				   __key, __size, __shmflg);
         //abort();
         return (int)FAKE_KEY;
     }
@@ -190,11 +222,15 @@ shmget (key_t __key, size_t __size, int __shmflg) {
 /* Attach shared memory segment.  */
 // extern void *shmat (int __shmid, const void *__shmaddr, int __shmflg);
 void *shmat (int __shmid, const void *__shmaddr, int __shmflg) {
-	printf("# FIXING: void *shmat (int __shmid=%d, const void *__shmaddr=%p, int __shmflg=%d)\n", __shmid, __shmaddr, __shmflg);
+	if (pglite_debug_enabled_runtime())
+		printf("# FIXING: void *shmat (int __shmid=%d, const void *__shmaddr=%p, int __shmflg=%d)\n",
+			   __shmid, __shmaddr, __shmflg);
 	if (__shmid==666) {
 		return (void *)FAKE_SHM;
     } else {
-    	printf("# ERROR: void *shmat (int __shmid=%d, const void *__shmaddr=%p, int __shmflg=%d)\n", __shmid, __shmaddr, __shmflg);
+    	if (pglite_debug_enabled_runtime())
+			printf("# ERROR: void *shmat (int __shmid=%d, const void *__shmaddr=%p, int __shmflg=%d)\n",
+				   __shmid, __shmaddr, __shmflg);
         abort();
     }
 	return NULL;
@@ -204,10 +240,10 @@ void *shmat (int __shmid, const void *__shmaddr, int __shmflg) {
 // extern int shmdt (const void *__shmaddr);
 int
 shmdt (const void *__shmaddr) {
-	puts("# FIXME: int shmdt (const void *__shmaddr)");
+	if (pglite_debug_enabled_runtime())
+		puts("# FIXME: int shmdt (const void *__shmaddr)");
 	return 0;
 }
 
 
 #endif // PG_SHMEM
-

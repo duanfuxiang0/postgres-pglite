@@ -2,13 +2,16 @@
 
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../pglite/includes/pglite.h"
 #include "../pglite/includes/pglite-native.h"
@@ -18,12 +21,16 @@
 #define PATH_MAX 4096
 #endif
 
+/* pglite-native error cleanup helper (see pglite-native/pgl_interactive_one.c). */
+extern void clear_error(void);
+
 typedef struct pglite_db_internal {
     MemoryContext ctx;
     char *prefix;
     char *pgdata;
     char *default_dbname;
     char *default_username;
+    uint64 generation;
     bool initialized;
 } pglite_db_internal;
 
@@ -32,6 +39,7 @@ typedef struct pglite_conn_internal {
     pglite_database owner;
     char *dbname;
     char *username;
+    uint64 generation;
 } pglite_conn_internal;
 
 typedef struct pglite_result_internal {
@@ -43,6 +51,7 @@ typedef struct pglite_result_internal {
     char **values;
     int *lengths;
     bool *is_null;
+    char *command_tag;
     char *error_message;
 } pglite_result_internal;
 
@@ -56,15 +65,41 @@ typedef struct pglite_exec_builder {
     void *callback_arg;
     char **column_names;
     int32 column_count;
+    char **out_error;
 } pglite_exec_builder;
 
 typedef struct pglite_stmt_internal {
     MemoryContext ctx;
     pglite_connection connection;
     char *name;
+    uint64 generation;
 } pglite_stmt_internal;
 
 static uint32 pglite_stmt_counter = 0;
+
+typedef enum PgliteRuntimeState {
+    PGLITE_RUNTIME_CLOSED = 0,
+    PGLITE_RUNTIME_OPENING,
+    PGLITE_RUNTIME_BOOTSTRAPPING,
+    PGLITE_RUNTIME_READY,
+    PGLITE_RUNTIME_EXECUTING,
+    PGLITE_RUNTIME_BROKEN,
+    PGLITE_RUNTIME_CLOSING
+} PgliteRuntimeState;
+
+typedef enum PgliteResultClass {
+    PGLITE_RESULT_SUCCESS = 0,
+    PGLITE_RESULT_OPERATION_ERROR,
+    PGLITE_RESULT_RUNTIME_BROKEN,
+    PGLITE_RESULT_API_MISUSE
+} PgliteResultClass;
+
+static PgliteRuntimeState pglite_runtime_state = PGLITE_RUNTIME_CLOSED;
+static PgliteResultClass pglite_last_result_class = PGLITE_RESULT_SUCCESS;
+static volatile uint32 pglite_operation_in_flight = 0;
+static uint64 pglite_runtime_generation = 0;
+static pglite_db_internal *pglite_active_db = NULL;
+static pglite_conn_internal *pglite_active_conn = NULL;
 
 static MemoryContext
 pglite_api_context(void)
@@ -79,6 +114,75 @@ pglite_api_context(void)
 }
 
 static void
+pglite_set_result_class(PgliteResultClass result_class)
+{
+    pglite_last_result_class = result_class;
+}
+
+static void
+pglite_set_error(char **out_error, const char *message)
+{
+    if (!out_error || *out_error != NULL || !message)
+        return;
+
+    *out_error = MemoryContextStrdup(pglite_api_context(), message);
+}
+
+static bool
+pglite_begin_operation(char **out_error)
+{
+    uint32 expected = 0;
+
+    if (!__atomic_compare_exchange_n(&pglite_operation_in_flight,
+                                     &expected,
+                                     1,
+                                     false,
+                                     __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "pglite operation already in progress");
+        return false;
+    }
+    return true;
+}
+
+static void
+pglite_end_operation(void)
+{
+    __atomic_store_n(&pglite_operation_in_flight, 0, __ATOMIC_RELEASE);
+}
+
+static bool
+pglite_require_runtime_ready(char **out_error)
+{
+    if (pglite_runtime_state == PGLITE_RUNTIME_BROKEN)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "runtime is BROKEN; only disconnect/close are allowed");
+        return false;
+    }
+
+    if (pglite_runtime_state != PGLITE_RUNTIME_READY)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "runtime is not READY");
+        return false;
+    }
+
+    return true;
+}
+
+static bool
+pglite_conn_is_active(const pglite_conn_internal *conn)
+{
+    if (conn == NULL)
+        return false;
+
+    return conn->generation == pglite_runtime_generation;
+}
+
+static void
 pglite_free_string_array(char **items, int count)
 {
     if (!items)
@@ -89,6 +193,12 @@ pglite_free_string_array(char **items, int count)
             pfree(items[i]);
     }
     pfree(items);
+}
+
+static inline bool
+pglite_cell_is_binary(const int16_t *formats, int field_index)
+{
+    return formats != NULL && formats[field_index] == 1;
 }
 
 static void
@@ -113,6 +223,10 @@ pglite_builder_row_description(void *arg, int field_count, const PgliteResultFie
 
         for (int i = 0; i < field_count; i++)
         {
+            if (fields[i].format_code == 1)
+                ereport(ERROR,
+                        (errmsg("binary result format is not supported by pglite native API")));
+
             result->columns[i].table_oid = fields[i].table_oid;
             result->columns[i].column_attno = fields[i].column_attno;
             result->columns[i].type_oid = fields[i].type_oid;
@@ -201,6 +315,10 @@ pglite_builder_data_row(void *arg, int field_count, const char *const *values,
             continue;
         }
 
+        if (pglite_cell_is_binary(formats, i))
+            ereport(ERROR,
+                    (errmsg("binary result format is not supported by pglite native API")));
+
         int copy_len = lengths[i];
         char *copy = (char *) palloc(copy_len + 1);
         memcpy(copy, values[i], copy_len);
@@ -216,13 +334,47 @@ pglite_builder_data_row(void *arg, int field_count, const char *const *values,
 }
 
 static void
+pglite_builder_error(void *arg, const char *message)
+{
+    pglite_result_builder *builder = (pglite_result_builder *) arg;
+    pglite_result_internal *result = builder ? builder->result : NULL;
+    const char *msg = message ? message : "pglite error";
+
+    if (!result)
+        return;
+
+    MemoryContext old = MemoryContextSwitchTo(result->ctx);
+    if (result->error_message)
+        pfree(result->error_message);
+    result->error_message = pstrdup(msg);
+    MemoryContextSwitchTo(old);
+}
+
+static void
+pglite_builder_command_complete(void *arg, const char *command_tag)
+{
+    pglite_result_builder *builder = (pglite_result_builder *) arg;
+    pglite_result_internal *result = builder ? builder->result : NULL;
+
+    if (!result)
+        return;
+
+    MemoryContext old = MemoryContextSwitchTo(result->ctx);
+    if (result->command_tag)
+        pfree(result->command_tag);
+    result->command_tag = pstrdup(command_tag ? command_tag : "");
+    MemoryContextSwitchTo(old);
+}
+
+static void
 pglite_exec_row_description(void *arg, int field_count, const PgliteResultField *fields)
 {
     pglite_exec_builder *builder = (pglite_exec_builder *) arg;
+    int32 old_column_count = builder->column_count;
 
-    builder->column_count = field_count;
-    pglite_free_string_array(builder->column_names, field_count);
+    pglite_free_string_array(builder->column_names, old_column_count);
     builder->column_names = NULL;
+    builder->column_count = field_count;
 
     if (field_count <= 0)
         return;
@@ -230,6 +382,10 @@ pglite_exec_row_description(void *arg, int field_count, const PgliteResultField 
     builder->column_names = (char **) palloc0(sizeof(char *) * field_count);
     for (int i = 0; i < field_count; i++)
     {
+        if (fields[i].format_code == 1)
+            ereport(ERROR,
+                    (errmsg("binary result format is not supported by pglite native API")));
+
         if (fields[i].name)
             builder->column_names[i] = pstrdup(fields[i].name);
     }
@@ -254,6 +410,10 @@ pglite_exec_data_row(void *arg, int field_count, const char *const *values,
             continue;
         }
 
+        if (pglite_cell_is_binary(formats, i))
+            ereport(ERROR,
+                    (errmsg("binary result format is not supported by pglite native API")));
+
         int copy_len = lengths[i];
         row_values[i] = (char *) palloc(copy_len + 1);
         memcpy(row_values[i], values[i], copy_len);
@@ -274,9 +434,14 @@ pglite_exec_data_row(void *arg, int field_count, const char *const *values,
 static void
 pglite_exec_error(void *arg, const char *message)
 {
-    (void) arg;
-    ereport(ERROR,
-            (errmsg_internal("%s", message ? message : "pglite error")));
+    pglite_exec_builder *builder = (pglite_exec_builder *) arg;
+    char **out_error = builder ? builder->out_error : NULL;
+
+    if (!out_error || *out_error != NULL)
+        return;
+
+    *out_error = MemoryContextStrdup(pglite_api_context(),
+                                     message ? message : "pglite error");
 }
 
 static bool
@@ -297,15 +462,71 @@ write_sql_to_stream(FILE *stream, const char *sql)
     return true;
 }
 
+static bool
+pglite_sql_starts_with_copy(const char *sql)
+{
+	const unsigned char *p = (const unsigned char *) sql;
+
+	if (p == NULL)
+		return false;
+
+	while (*p != '\0')
+	{
+		while (isspace(*p))
+			p++;
+
+		if (p[0] == '-' && p[1] == '-')
+		{
+			p += 2;
+			while (*p != '\0' && *p != '\n')
+				p++;
+			continue;
+		}
+
+		if (p[0] == '/' && p[1] == '*')
+		{
+			p += 2;
+			while (*p != '\0')
+			{
+				if (p[0] == '*' && p[1] == '/')
+				{
+					p += 2;
+					break;
+				}
+				p++;
+			}
+			continue;
+		}
+
+		if (p[0] == ';')
+		{
+			p++;
+			continue;
+		}
+
+		break;
+	}
+
+	if (pg_strncasecmp((const char *) p, "copy", 4) != 0)
+		return false;
+
+	return p[4] == '\0' || isspace(p[4]) || p[4] == '(';
+}
+
 static pglite_state
 pglite_run_sql_with_hook(pglite_connection conn, const char *sql,
                          PgliteProtoHook *hook, char **out_error)
 {
-    FILE *stream = tmpfile();
-    pglite_state state = PGLITE_ERROR;
+	FILE *stream = tmpfile();
+	pglite_state state = PGLITE_ERROR;
+	bool hook_installed = false;
+	int proc_exit_code = 0;
+	PgliteTerminationKind term_kind = PGLITE_TERM_NONE;
 
     if (out_error)
         *out_error = NULL;
+
+    pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
 
     if (!stream)
         return PGLITE_ERROR;
@@ -316,34 +537,152 @@ pglite_run_sql_with_hook(pglite_connection conn, const char *sql,
         return PGLITE_ERROR;
     }
 
+	pglite_reset_last_termination();
+
     PG_TRY();
     {
         if (hook)
-            pglite_proto_install_hook(hook);
+        {
+            if (!pglite_proto_install_hook(hook))
+            {
+                pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+                pglite_set_error(out_error, "pglite protocol hook is already active");
+                fclose(stream);
+                return PGLITE_ERROR;
+            }
+            hook_installed = true;
+        }
 
         int rc = pgl_run_sql_stream(stream, conn->dbname, conn->username);
-        state = (rc == 0) ? PGLITE_SUCCESS : PGLITE_ERROR;
+        if (rc == 0)
+        {
+            pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+            state = PGLITE_SUCCESS;
+        }
+		else if (pglite_consume_last_termination(&term_kind, &proc_exit_code))
+		{
+			char errbuf[160];
 
-        if (hook)
+			if (term_kind == PGLITE_TERM_PANIC)
+				snprintf(errbuf, sizeof(errbuf),
+						 "backend terminated via PANIC; runtime is BROKEN");
+			else
+				snprintf(errbuf, sizeof(errbuf),
+						 "backend terminated via proc_exit(%d); runtime is BROKEN",
+						 proc_exit_code);
+			pglite_set_result_class(PGLITE_RESULT_RUNTIME_BROKEN);
+			pglite_set_error(out_error, errbuf);
+			pglite_runtime_state = PGLITE_RUNTIME_BROKEN;
+            state = PGLITE_ERROR;
+        }
+        else
+            state = PGLITE_ERROR;
+
+        if (hook_installed)
             pglite_proto_clear_hook(hook);
     }
     PG_CATCH();
     {
         ErrorData *edata = CopyErrorData();
-        if (hook)
+
+        if (hook_installed)
+            pglite_proto_emit_error((edata && edata->message) ? edata->message
+                                                              : "pglite error");
+
+        if (hook_installed)
             pglite_proto_clear_hook(hook);
 
-        if (out_error && edata && edata->message)
+        if (out_error && *out_error == NULL && edata && edata->message)
             *out_error = MemoryContextStrdup(pglite_api_context(), edata->message);
 
-        FlushErrorState();
         FreeErrorData(edata);
+        /* Ensure the embedded backend returns to a clean state for subsequent calls. */
+        clear_error();
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
         state = PGLITE_ERROR;
     }
     PG_END_TRY();
 
     fclose(stream);
     return state;
+}
+
+static pglite_state
+pglite_run_sql_boundary_owned(pglite_connection conn, const char *sql,
+                              pglite_result *out_result, char **out_error)
+{
+    if (out_error)
+    {
+        *out_error = NULL;
+    }
+    if (out_result)
+    {
+        *out_result = NULL;
+    }
+
+	if (!out_result)
+	{
+		pglite_state state;
+
+		if (pglite_sql_starts_with_copy(sql))
+		{
+			pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+			pglite_set_error(out_error,
+							 "COPY is not supported in pglite native host ABI yet");
+			return PGLITE_ERROR;
+		}
+
+		pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+		state = pglite_run_sql_with_hook(conn, sql, NULL, out_error);
+			if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+				pglite_runtime_state = PGLITE_RUNTIME_READY;
+			return state;
+		}
+
+    MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
+                                              "pglite_result",
+                                              ALLOCSET_DEFAULT_SIZES);
+    pglite_result_internal *result = (pglite_result_internal *)
+        MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
+    result->ctx = ctx;
+
+	pglite_result_builder builder = { .result = result, .saw_description = false };
+
+	if (pglite_sql_starts_with_copy(sql))
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		pglite_set_error(out_error,
+						 "COPY is not supported in pglite native host ABI yet");
+		MemoryContextDelete(ctx);
+		return PGLITE_ERROR;
+	}
+
+	PgliteProtoHook hook = {
+        .on_row_description = pglite_builder_row_description,
+        .on_data_row = pglite_builder_data_row,
+        .on_command_complete = pglite_builder_command_complete,
+        .on_error_message = pglite_builder_error,
+        .arg = &builder
+    };
+
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+    pglite_state state = pglite_run_sql_with_hook(conn, sql, &hook, out_error);
+    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+
+    if (state != PGLITE_SUCCESS)
+    {
+        if (out_error && *out_error == NULL &&
+            result->error_message && *result->error_message)
+            *out_error = MemoryContextStrdup(pglite_api_context(),
+                                             result->error_message);
+        MemoryContextDelete(ctx);
+        return state;
+    }
+
+    *out_result = result;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    return PGLITE_SUCCESS;
 }
 
 static const char *
@@ -360,17 +699,51 @@ pglite_default_db(void)
     return (env && *env) ? env : "template1";
 }
 
+static const char *
+pglite_normalize_prefix(const char *prefix, char *buf, size_t buflen)
+{
+    size_t cwd_len;
+    size_t prefix_len;
+
+    if (!prefix || !*prefix)
+        return prefix;
+
+    if (prefix[0] == '/')
+        return prefix;
+
+    if (!buf || buflen == 0)
+        return prefix;
+
+    if (!getcwd(buf, buflen))
+        return prefix;
+
+    cwd_len = strlen(buf);
+    prefix_len = strlen(prefix);
+    if (cwd_len + 1 + prefix_len + 1 > buflen)
+        return prefix;
+
+    buf[cwd_len] = '/';
+    memcpy(buf + cwd_len + 1, prefix, prefix_len + 1);
+    return buf;
+}
+
 static void
 pglite_apply_prefix(const char *prefix)
 {
+    char normalized_prefix[PATH_MAX];
+    const char *effective_prefix;
     if (!prefix || !*prefix)
         return;
 
-    char data_dir[PATH_MAX];
-    snprintf(data_dir, sizeof(data_dir), "%s/base", prefix);
+    effective_prefix = pglite_normalize_prefix(prefix,
+                                               normalized_prefix,
+                                               sizeof(normalized_prefix));
 
-    setenv("PREFIX", prefix, 1);
-    setenv("PGSYSCONFDIR", prefix, 1);
+    char data_dir[PATH_MAX];
+    snprintf(data_dir, sizeof(data_dir), "%s/base", effective_prefix);
+
+    setenv("PREFIX", effective_prefix, 1);
+    setenv("PGSYSCONFDIR", effective_prefix, 1);
     setenv("PGDATA", data_dir, 1);
     setenv("PGUSER", "postgres", 1);
     setenv("PGDATABASE", "template1", 1);
@@ -383,57 +756,120 @@ pglite_bootstrap_engine(const char *path)
 {
     static bool initialized = false;
     static char active_prefix[PATH_MAX];
+    char normalized_prefix[PATH_MAX];
+    const char *effective_path;
 
-    if (initialized)
-    {
-        if (strncmp(active_prefix, path, PATH_MAX) != 0)
-            ereport(ERROR,
-                    (errmsg("pglite engine already started with prefix \"%s\"", active_prefix)));
-        return true;
-    }
+    effective_path = pglite_normalize_prefix(path,
+                                             normalized_prefix,
+                                             sizeof(normalized_prefix));
+
+	if (initialized)
+	{
+		if (strncmp(active_prefix, effective_path, PATH_MAX) != 0)
+		{
+			pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+			return false;
+		}
+		return true;
+	}
 
     pglite_apply_prefix(path);
 
-    if (pgl_native_startup(path, pglite_default_db()) != 0)
-        return false;
+	pglite_runtime_state = PGLITE_RUNTIME_OPENING;
 
-    if (pgl_native_initdb_if_needed() < 0)
-        return false;
+	if (pgl_native_startup(effective_path, pglite_default_db()) != 0)
+		return false;
 
-    strlcpy(active_prefix, path, sizeof(active_prefix));
-    initialized = true;
-    return true;
+	pglite_runtime_state = PGLITE_RUNTIME_BOOTSTRAPPING;
+
+	if (pgl_native_initdb_if_needed() < 0)
+		return false;
+
+	strlcpy(active_prefix, effective_path, sizeof(active_prefix));
+	initialized = true;
+	return true;
 }
 
 PGLITE_API pglite_state
 pglite_open(const char *path, pglite_database *out_db)
 {
-    if (!path || !out_db)
-        return PGLITE_ERROR;
+    char normalized_prefix[PATH_MAX];
+    const char *effective_path;
+    bool bootstrap_ok = false;
 
-    *out_db = NULL;
+    if (!path || !out_db)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+
+	*out_db = NULL;
+
+	/*
+	 * initdb/bootstrap can run with ExitOnAnyError=true, but host-side open
+	 * validations must not inherit that sticky mode.
+	 */
+	ExitOnAnyError = false;
+
+	if (!pglite_begin_operation(NULL))
+		return PGLITE_ERROR;
+
+    if (pglite_runtime_state != PGLITE_RUNTIME_CLOSED)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    effective_path = pglite_normalize_prefix(path,
+                                             normalized_prefix,
+                                             sizeof(normalized_prefix));
+
     MemoryContext ctx = pglite_api_context();
 
-    if (!pglite_bootstrap_engine(path))
+    PG_TRY();
+    {
+        bootstrap_ok = pglite_bootstrap_engine(effective_path);
+    }
+    PG_CATCH();
+    {
+        bootstrap_ok = false;
+        clear_error();
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+    }
+    PG_END_TRY();
+
+    if (!bootstrap_ok)
+    {
+        if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+            pglite_runtime_state = PGLITE_RUNTIME_CLOSED;
+        pglite_end_operation();
         return PGLITE_ERROR;
+    }
 
     pglite_db_internal *db = (pglite_db_internal *)
         MemoryContextAllocZero(ctx, sizeof(pglite_db_internal));
 
     db->ctx = ctx;
-    db->prefix = MemoryContextStrdup(ctx, path);
+    db->prefix = MemoryContextStrdup(ctx, effective_path);
 
     {
         char data_dir[PATH_MAX];
-        snprintf(data_dir, sizeof(data_dir), "%s/base", path);
+        snprintf(data_dir, sizeof(data_dir), "%s/base", effective_path);
         db->pgdata = MemoryContextStrdup(ctx, data_dir);
     }
 
     db->default_dbname = MemoryContextStrdup(ctx, pglite_default_db());
     db->default_username = MemoryContextStrdup(ctx, pglite_default_user());
+    db->generation = ++pglite_runtime_generation;
     db->initialized = true;
 
     *out_db = db;
+    pglite_active_db = db;
+    pglite_active_conn = NULL;
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
     return PGLITE_SUCCESS;
 }
 
@@ -443,7 +879,21 @@ pglite_close(pglite_database *db_ptr)
     if (!db_ptr || !*db_ptr)
         return;
 
+    if (!pglite_begin_operation(NULL))
+        return;
+
+    if (pglite_runtime_state != PGLITE_RUNTIME_READY &&
+        pglite_runtime_state != PGLITE_RUNTIME_BROKEN &&
+        pglite_runtime_state != PGLITE_RUNTIME_CLOSED)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return;
+    }
+
     pglite_db_internal *db = *db_ptr;
+    pglite_runtime_state = PGLITE_RUNTIME_CLOSING;
+    pglite_active_conn = NULL;
 
     if (db->prefix)
         pfree(db->prefix);
@@ -456,15 +906,47 @@ pglite_close(pglite_database *db_ptr)
 
     pfree(db);
     *db_ptr = NULL;
+    pglite_active_db = NULL;
+    pglite_runtime_state = PGLITE_RUNTIME_CLOSED;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
 }
 
 PGLITE_API pglite_state
 pglite_connect(pglite_database db, pglite_connection *out_conn)
 {
     if (!db || !out_conn)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
         return PGLITE_ERROR;
+    }
 
     *out_conn = NULL;
+
+    if (!pglite_begin_operation(NULL))
+        return PGLITE_ERROR;
+
+    if (!pglite_require_runtime_ready(NULL))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (db != pglite_active_db || db->generation != pglite_runtime_generation)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (pglite_active_conn != NULL &&
+        pglite_conn_is_active(pglite_active_conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
     MemoryContext ctx = pglite_api_context();
 
     pglite_conn_internal *conn = (pglite_conn_internal *)
@@ -474,8 +956,12 @@ pglite_connect(pglite_database db, pglite_connection *out_conn)
     conn->owner = db;
     conn->dbname = MemoryContextStrdup(ctx, db->default_dbname);
     conn->username = MemoryContextStrdup(ctx, db->default_username);
+    conn->generation = db->generation;
 
     *out_conn = conn;
+    pglite_active_conn = conn;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
     return PGLITE_SUCCESS;
 }
 
@@ -485,13 +971,21 @@ pglite_disconnect(pglite_connection *conn_ptr)
     if (!conn_ptr || !*conn_ptr)
         return;
 
+    if (!pglite_begin_operation(NULL))
+        return;
+
     pglite_conn_internal *conn = *conn_ptr;
+    if (pglite_active_conn == conn)
+        pglite_active_conn = NULL;
+
     if (conn->dbname)
         pfree(conn->dbname);
     if (conn->username)
         pfree(conn->username);
     pfree(conn);
     *conn_ptr = NULL;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
 }
 
 PGLITE_API pglite_state
@@ -499,13 +993,46 @@ pglite_exec(pglite_connection conn, const char *sql,
             pglite_exec_callback callback, void *user_data, char **out_error)
 {
     if (!conn || !sql)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
         return PGLITE_ERROR;
+    }
+
+    if (out_error)
+        *out_error = NULL;
+
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+
+    if (!pglite_require_runtime_ready(out_error))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+	if (!pglite_conn_is_active(conn))
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		pglite_set_error(out_error, "connection handle is not active");
+		pglite_end_operation();
+		return PGLITE_ERROR;
+	}
+
+	if (pglite_sql_starts_with_copy(sql))
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		pglite_set_error(out_error,
+						 "COPY is not supported in pglite native host ABI yet");
+		pglite_end_operation();
+		return PGLITE_ERROR;
+	}
 
     pglite_exec_builder builder = {
         .callback = callback,
         .callback_arg = user_data,
         .column_names = NULL,
-        .column_count = 0
+        .column_count = 0,
+        .out_error = out_error
     };
 
     PgliteProtoHook hook = {
@@ -515,8 +1042,13 @@ pglite_exec(pglite_connection conn, const char *sql,
         .arg = &builder
     };
 
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
     pglite_state state = pglite_run_sql_with_hook(conn, sql, &hook, out_error);
+    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+
     pglite_free_string_array(builder.column_names, builder.column_count);
+    pglite_end_operation();
     return state;
 }
 
@@ -525,9 +1057,35 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
                const char *sql, pglite_statement *out_stmt)
 {
     if (!conn || !sql || !out_stmt)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
         return PGLITE_ERROR;
+    }
 
     *out_stmt = NULL;
+
+    if (!pglite_begin_operation(NULL))
+        return PGLITE_ERROR;
+
+    if (!pglite_require_runtime_ready(NULL))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+	if (!pglite_conn_is_active(conn))
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		pglite_end_operation();
+		return PGLITE_ERROR;
+	}
+
+	if (pglite_sql_starts_with_copy(sql))
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		pglite_end_operation();
+		return PGLITE_ERROR;
+	}
 
     char generated_name[64];
     const char *effective_name = statement_name;
@@ -546,11 +1104,18 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
                      quote_identifier(effective_name),
                      sql);
 
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
     pglite_state state = pglite_run_sql_with_hook(conn, buf.data, NULL, NULL);
+    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+
     pfree(buf.data);
 
     if (state != PGLITE_SUCCESS)
+    {
+        pglite_end_operation();
         return state;
+    }
 
     pglite_stmt_internal *stmt = (pglite_stmt_internal *)
         MemoryContextAllocZero(pglite_api_context(), sizeof(pglite_stmt_internal));
@@ -558,50 +1123,119 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
     stmt->ctx = pglite_api_context();
     stmt->connection = conn;
     stmt->name = MemoryContextStrdup(stmt->ctx, effective_name);
+    stmt->generation = conn->generation;
 
     *out_stmt = stmt;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
     return PGLITE_SUCCESS;
+}
+
+static pglite_state
+pglite_build_execute_sql(pglite_stmt_internal *stmt,
+                         const char *const *params,
+                         size_t param_count,
+                         char **out_sql)
+{
+    pglite_state state = PGLITE_ERROR;
+    MemoryContext tmp_ctx;
+    MemoryContext old_ctx;
+
+    *out_sql = NULL;
+
+    tmp_ctx = AllocSetContextCreate(pglite_api_context(),
+                                    "pglite_execute_sql",
+                                    ALLOCSET_DEFAULT_SIZES);
+    old_ctx = MemoryContextSwitchTo(tmp_ctx);
+
+    PG_TRY();
+    {
+        StringInfoData buf;
+        initStringInfo(&buf);
+
+        appendStringInfo(&buf, "EXECUTE %s", quote_identifier(stmt->name));
+
+        if (param_count > 0)
+        {
+            appendStringInfoChar(&buf, '(');
+            for (size_t i = 0; i < param_count; i++)
+            {
+                if (i > 0)
+                    appendStringInfoString(&buf, ", ");
+                if (!params || !params[i])
+                {
+                    appendStringInfoString(&buf, "NULL");
+                    continue;
+                }
+
+                char *literal = quote_literal_cstr(params[i]);
+                appendStringInfoString(&buf, literal);
+                pfree(literal);
+            }
+            appendStringInfoChar(&buf, ')');
+        }
+
+        *out_sql = MemoryContextStrdup(pglite_api_context(), buf.data);
+        state = PGLITE_SUCCESS;
+    }
+    PG_CATCH();
+    {
+        clear_error();
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+        state = PGLITE_ERROR;
+    }
+    PG_END_TRY();
+
+    MemoryContextSwitchTo(old_ctx);
+    MemoryContextDelete(tmp_ctx);
+    return state;
 }
 
 PGLITE_API pglite_state
 pglite_execute_prepared(pglite_statement handle, const char *const *params,
                         size_t param_count, pglite_result *out_result)
 {
+    pglite_stmt_internal *stmt;
+    char *sql = NULL;
+    pglite_state state;
+
+    if (out_result)
+        *out_result = NULL;
+
     if (!handle)
-        return PGLITE_ERROR;
-
-    pglite_stmt_internal *stmt = (pglite_stmt_internal *) handle;
-
-    StringInfoData buf;
-    initStringInfo(&buf);
-
-    appendStringInfo(&buf, "EXECUTE %s", quote_identifier(stmt->name));
-
-    if (param_count > 0)
     {
-        appendStringInfoChar(&buf, '(');
-        for (size_t i = 0; i < param_count; i++)
-        {
-            if (i > 0)
-                appendStringInfoString(&buf, ", ");
-            if (!params || !params[i])
-            {
-                appendStringInfoString(&buf, "NULL");
-                continue;
-            }
-            char *literal = quote_literal_cstr(params[i]);
-            appendStringInfoString(&buf, literal);
-            pfree(literal);
-        }
-        appendStringInfoChar(&buf, ')');
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
     }
 
-    pglite_state state;
-    if (out_result)
-        state = pglite_query(stmt->connection, buf.data, out_result);
-    else
-        state = pglite_run_sql_with_hook(stmt->connection, buf.data, NULL, NULL);
-    pfree(buf.data);
+    if (!pglite_begin_operation(NULL))
+        return PGLITE_ERROR;
+
+    if (!pglite_require_runtime_ready(NULL))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    stmt = (pglite_stmt_internal *) handle;
+    if (!stmt->connection ||
+        stmt->generation != pglite_runtime_generation ||
+        !pglite_conn_is_active(stmt->connection))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (pglite_build_execute_sql(stmt, params, param_count, &sql) != PGLITE_SUCCESS)
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    state = pglite_run_sql_boundary_owned(stmt->connection, sql, out_result, NULL);
+    pfree(sql);
+    pglite_end_operation();
     return state;
 }
 
@@ -611,54 +1245,76 @@ pglite_statement_close(pglite_statement *stmt_ptr)
     if (!stmt_ptr || !*stmt_ptr)
         return;
 
+    if (!pglite_begin_operation(NULL))
+        return;
+
     pglite_stmt_internal *stmt = *stmt_ptr;
 
-    StringInfoData buf;
-    initStringInfo(&buf);
-    appendStringInfo(&buf, "DEALLOCATE %s", quote_identifier(stmt->name));
-    pglite_run_sql_with_hook(stmt->connection, buf.data, NULL, NULL);
-    pfree(buf.data);
+    if (pglite_runtime_state == PGLITE_RUNTIME_READY &&
+        stmt->generation == pglite_runtime_generation &&
+        pglite_conn_is_active(stmt->connection))
+    {
+        StringInfoData buf;
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "DEALLOCATE %s", quote_identifier(stmt->name));
+        pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+        pglite_run_sql_with_hook(stmt->connection, buf.data, NULL, NULL);
+        if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+            pglite_runtime_state = PGLITE_RUNTIME_READY;
+        pfree(buf.data);
+    }
 
     if (stmt->name)
         pfree(stmt->name);
     pfree(stmt);
     *stmt_ptr = NULL;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
 }
 
 PGLITE_API pglite_state
 pglite_query(pglite_connection conn, const char *sql, pglite_result *out_result)
 {
-    if (!conn || !sql)
-        return PGLITE_ERROR;
+    return pglite_query_ex(conn, sql, out_result, NULL);
+}
 
-    if (!out_result)
-        return pglite_run_sql_with_hook(conn, sql, NULL, NULL);
+PGLITE_API pglite_state
+pglite_query_ex(pglite_connection conn, const char *sql, pglite_result *out_result,
+                char **out_error)
+{
+    pglite_state state;
 
-    MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
-                                              "pglite_result",
-                                              ALLOCSET_DEFAULT_SIZES);
-    pglite_result_internal *result = (pglite_result_internal *)
-        MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
-    result->ctx = ctx;
-
-    pglite_result_builder builder = { .result = result, .saw_description = false };
-
-    PgliteProtoHook hook = {
-        .on_row_description = pglite_builder_row_description,
-        .on_data_row = pglite_builder_data_row,
-        .arg = &builder
-    };
-
-    pglite_state state = pglite_run_sql_with_hook(conn, sql, &hook, NULL);
-    if (state != PGLITE_SUCCESS)
-    {
-        MemoryContextDelete(ctx);
+    if (out_error)
+        *out_error = NULL;
+    if (out_result)
         *out_result = NULL;
-        return state;
+
+    if (!conn || !sql)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
     }
 
-    *out_result = result;
-    return PGLITE_SUCCESS;
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+
+    if (!pglite_require_runtime_ready(out_error))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (!pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    state = pglite_run_sql_boundary_owned(conn, sql, out_result, out_error);
+    pglite_end_operation();
+    return state;
 }
 
 PGLITE_API void
@@ -703,6 +1359,13 @@ pglite_result_column_type(pglite_result handle, int32_t column_index)
     if (!result || column_index < 0 || column_index >= result->column_count)
         return 0;
     return result->columns[column_index].type_oid;
+}
+
+PGLITE_API const char *
+pglite_result_command_tag(pglite_result handle)
+{
+    pglite_result_internal *result = (pglite_result_internal *) handle;
+    return result ? result->command_tag : NULL;
 }
 
 static inline int64_t
@@ -776,5 +1439,3 @@ pglite_free_error(char *error_message)
     if (error_message)
         pfree(error_message);
 }
-
-

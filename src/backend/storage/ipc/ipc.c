@@ -53,6 +53,127 @@ static bool atexit_callback_setup = false;
 /* local functions */
 static void proc_exit_prepare(int code);
 
+#if defined(PGLITE_NATIVE_BUILD)
+static sigjmp_buf *pglite_proc_exit_jmp = NULL;
+static volatile int *pglite_proc_exit_code_target = NULL;
+static volatile PgliteTerminationKind pglite_last_termination_kind = PGLITE_TERM_NONE;
+static volatile int pglite_last_termination_exit_code = 0;
+
+void
+pglite_set_proc_exit_jump(sigjmp_buf *target, volatile int *exit_code_target)
+{
+	pglite_proc_exit_jmp = target;
+	pglite_proc_exit_code_target = exit_code_target;
+}
+
+void
+pglite_clear_proc_exit_jump(void)
+{
+	pglite_proc_exit_jmp = NULL;
+	pglite_proc_exit_code_target = NULL;
+}
+
+void
+pglite_reset_last_termination(void)
+{
+	pglite_last_termination_kind = PGLITE_TERM_NONE;
+	pglite_last_termination_exit_code = 0;
+	/*
+	 * In upstream process model, proc_exit_inprogress/shmem_exit_inprogress
+	 * are terminal flags because the backend is about to exit. Embedded
+	 * native mode survives proc_exit via non-local return, so clear stale
+	 * flags at operation boundary reset.
+	 */
+	proc_exit_inprogress = false;
+	shmem_exit_inprogress = false;
+}
+
+bool
+pglite_consume_last_termination(PgliteTerminationKind *kind, int *exit_code)
+{
+	if (pglite_last_termination_kind == PGLITE_TERM_NONE)
+		return false;
+
+	if (kind != NULL)
+		*kind = pglite_last_termination_kind;
+	if (exit_code != NULL)
+		*exit_code = pglite_last_termination_exit_code;
+
+	pglite_last_termination_kind = PGLITE_TERM_NONE;
+	pglite_last_termination_exit_code = 0;
+	return true;
+}
+
+void
+pglite_reset_last_proc_exit(void)
+{
+	pglite_reset_last_termination();
+}
+
+bool
+pglite_consume_last_proc_exit(int *exit_code)
+{
+	if (pglite_last_termination_kind != PGLITE_TERM_PROC_EXIT)
+		return false;
+
+	if (exit_code != NULL)
+		*exit_code = pglite_last_termination_exit_code;
+	pglite_last_termination_kind = PGLITE_TERM_NONE;
+	pglite_last_termination_exit_code = 0;
+	return true;
+}
+
+static void
+pglite_jump_for_proc_exit(int code)
+{
+	sigjmp_buf  *target = pglite_proc_exit_jmp;
+
+	if (pglite_proc_exit_code_target != NULL)
+		*pglite_proc_exit_code_target = code;
+
+	pglite_last_termination_kind = PGLITE_TERM_PROC_EXIT;
+	pglite_last_termination_exit_code = code;
+
+	if (target != NULL)
+	{
+		/*
+		 * Detach the jump target before non-local return so recursive
+		 * cleanup paths cannot accidentally reuse a stale boundary.
+		 */
+		pglite_proc_exit_jmp = NULL;
+		pglite_proc_exit_code_target = NULL;
+		siglongjmp(*target, 1);
+	}
+
+	exit(code);
+}
+
+void
+pglite_jump_for_panic(void)
+{
+	sigjmp_buf  *target = pglite_proc_exit_jmp;
+
+	if (pglite_proc_exit_code_target != NULL)
+		*pglite_proc_exit_code_target = 0;
+
+	pglite_last_termination_kind = PGLITE_TERM_PANIC;
+	pglite_last_termination_exit_code = 0;
+
+	if (target != NULL)
+	{
+		/*
+		 * Reuse the same operation-scoped boundary as proc_exit interception.
+		 * PANIC must not return into the failing stack frame.
+		 */
+		pglite_proc_exit_jmp = NULL;
+		pglite_proc_exit_code_target = NULL;
+		siglongjmp(*target, 1);
+	}
+
+	abort();
+}
+#endif
+
 
 /* ----------------------------------------------------------------
  *						exit() handling stuff
@@ -104,8 +225,13 @@ void
 proc_exit(int code)
 {
 #if defined(__PGLITE__)
-	if (code==66) {
-		fprintf(stderr,"# 108:fake shutdown\n");
+#if defined(PGLITE_NATIVE_BUILD)
+	proc_exit_prepare(code);
+	pglite_jump_for_proc_exit(code);
+#else
+	if (code == 66)
+	{
+		fprintf(stderr, "# 108:fake shutdown\n");
 		proc_exit_inprogress = true;
 		InterruptPending = false;
 		ProcDiePending = false;
@@ -118,32 +244,32 @@ proc_exit(int code)
 
 		shmem_exit_inprogress = true;
 		int save_before_shmem_exit_index = before_shmem_exit_index;
-		while (--before_shmem_exit_index >= 0) {
-			if (before_shmem_exit_index!=4) {
-				printf("# skipped shmem_exit_index=%d/%d\n", before_shmem_exit_index, save_before_shmem_exit_index);
+		while (--before_shmem_exit_index >= 0)
+		{
+			if (before_shmem_exit_index != 4)
+			{
+				printf("# skipped shmem_exit_index=%d/%d\n",
+					   before_shmem_exit_index, save_before_shmem_exit_index);
 				continue;
-			} else
-				printf("# before_shmem_exit_index=%d/%d\n", before_shmem_exit_index, save_before_shmem_exit_index);
-			before_shmem_exit_list[before_shmem_exit_index].function(code, before_shmem_exit_list[before_shmem_exit_index].arg);
+			}
+			else
+				printf("# before_shmem_exit_index=%d/%d\n",
+					   before_shmem_exit_index, save_before_shmem_exit_index);
+			before_shmem_exit_list[before_shmem_exit_index].function(code,
+				before_shmem_exit_list[before_shmem_exit_index].arg);
 		}
 		before_shmem_exit_index = save_before_shmem_exit_index;
 		puts("# dsm_backend_shutdown ?");
-		// dsm_backend_shutdown();
+		/* dsm_backend_shutdown(); */
 		shmem_exit_inprogress = false;
-		/*
-
-		int save_on_proc_exit_index = on_proc_exit_index;
-		while (--on_proc_exit_index >= 0) {
-			printf("# on_proc_exit_list=%d/%d\n", on_proc_exit_list, save_on_proc_exit_index);
-			on_proc_exit_list[on_proc_exit_index].function(code, on_proc_exit_list[on_proc_exit_index].arg);
-		}
-		on_proc_exit_index = save_on_proc_exit_index;
-		*/
-	} else {
+	}
+	else
+	{
 		proc_exit_inprogress = true;
-		fprintf(stderr,"# proc_exit(%d) ignored at 118:%s\n",code, __FILE__);
-    }
-    return;
+		fprintf(stderr, "# proc_exit(%d) ignored at 118:%s\n", code, __FILE__);
+	}
+#endif
+	return;
 #endif
 	/* not safe if forked by system(), etc. */
 	if (MyProcPid != (int) getpid())
@@ -269,10 +395,13 @@ void
 shmem_exit(int code)
 {
 	shmem_exit_inprogress = true;
-if (code!=66){
-	/*
-	 * Call before_shmem_exit callbacks.
-	 *
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
+	if (code != 66)
+#endif
+	{
+		/*
+		 * Call before_shmem_exit callbacks.
+		 *
 	 * These should be things that need most of the system to still be up and
 	 * working, such as cleanup of temp relations, which requires catalog
 	 * access; or things that need to be completed because later cleanup steps
@@ -313,11 +442,11 @@ if (code!=66){
 	 */
 	elog(DEBUG3, "shmem_exit(%d): %d on_shmem_exit callbacks to make",
 		 code, on_shmem_exit_index);
-	while (--on_shmem_exit_index >= 0)
-		on_shmem_exit_list[on_shmem_exit_index].function(code,
-														 on_shmem_exit_list[on_shmem_exit_index].arg);
-	on_shmem_exit_index = 0;
-}
+		while (--on_shmem_exit_index >= 0)
+			on_shmem_exit_list[on_shmem_exit_index].function(code,
+															 on_shmem_exit_list[on_shmem_exit_index].arg);
+		on_shmem_exit_index = 0;
+	}
 	shmem_exit_inprogress = false;
 }
 
@@ -418,7 +547,7 @@ before_shmem_exit(pg_on_exit_callback function, Datum arg)
 void
 on_shmem_exit(pg_on_exit_callback function, Datum arg)
 {
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
     if (!atexit_callback_setup) {
         PDEBUG("# 410:" __FILE__ " on_shmem_exit(pg_on_exit_callback function, Datum arg) FIRST CALL");
         if (on_shmem_exit_index >= MAX_ON_EXITS) {

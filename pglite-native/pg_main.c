@@ -5,41 +5,53 @@
  * headers/macros so it can be built with a standard toolchain.
  */
 
-// for handling REVOKE exception in initdb
+/* For handling REVOKE exception in initdb. */
 #if defined(__PGLITE__)
-#   define FIXME 1
+#define FIXME 1
 #else
-#   define FIXME 0
+#define FIXME 0
 #endif
 
 #define PGL_MAIN
 #define PGL_INITDB_MAIN
-// #define PGDEBUG_STARTUP
-
-// host files for pipe simulation
-#define IDB_PIPE_BOOT "/tmp/initdb.boot.txt"
-#define IDB_PIPE_SINGLE "/tmp/initdb.single.txt"
+/* #define PGDEBUG_STARTUP */
 
 #ifndef __EMSCRIPTEN__
 #define EMSCRIPTEN_KEEPALIVE __attribute__((visibility("default")))
 #endif
 
-#include "pgl_os.h"
-
-// ----------------------- pglite ----------------------------
+/* PostgreSQL headers */
 #include "postgres.h"
+#include "access/xlog.h"
+#include "libpq/pqformat.h"
+#include "miscadmin.h"
+#include "pgstat.h"
+#include "replication/walsender.h"
+#include "storage/ipc.h"
+#include "storage/proc.h"
+#include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
-#include "tcop/tcopprot.h"
+#include "utils/timestamp.h"
 
-#include <unistd.h>             /* chdir */
-#include <sys/stat.h>           /* mkdir */
+/* System headers */
+#include <errno.h>
+#include <limits.h>
 #include <setjmp.h>             /* setjmp/longjmp for exit handling */
+#include <string.h>
+#include <sys/stat.h>           /* mkdir */
+#include <unistd.h>             /* chdir */
 
-// globals
+/* Local headers */
+#include "../pglite/includes/pglite-native.h"
+#include "pgl_os.h"
+
+/* Global runtime state. */
 
 int g_argc;
 char **g_argv;
+static char *g_argv_stable[2] = {NULL, NULL};
 extern char **environ;
 
 const char *PREFIX;
@@ -51,43 +63,42 @@ const char *progname;
 volatile bool is_node = true;
 volatile int pgl_idb_status;
 
-// now backend start manually after initdb.
-// TODO: log sync start failures and ask to repair/clean up db.
+/*
+ * Backend starts manually after initdb.
+ * TODO: log sync start failures and ask to repair/clean up db.
+ */
 volatile int async_restart = 1;
 
-#define IDB_OK  0b11111110
-#define IDB_FAILED  0b0001
-#define IDB_CALLED  0b0010
-#define IDB_HASDB   0b0100
-#define IDB_HASUSER 0b1000
-
-
-#define WASM_PGDATA WASM_PREFIX "/base"
+/* initdb status bits */
+#define IDB_OK		0xFE
+#define IDB_FAILED	0x01
+#define IDB_CALLED	0x02
+#define IDB_HASDB	0x04
+#define IDB_HASUSER	0x08
 
 extern bool IsPostmasterEnvironment;
 
 #define help(name)
 
-#define BREAKV(x) { printf("BREAKV : %d\n",__LINE__);return x; }
-#define BREAK { printf("BREAK : %d\n",__LINE__);return; }
-
+#define BREAKV(x) \
+	do { \
+		printf("BREAKV : %d\n", __LINE__); \
+		return (x); \
+	} while (0)
+#define BREAK \
+	do { \
+		printf("BREAK : %d\n", __LINE__); \
+		return; \
+	} while (0)
 
 extern int pgl_initdb_main(void);
 extern void pg_proc_exit(int code);
 extern int BootstrapModeMain(int, char **, int);
 
-
-// PostgresSingleUserMain / PostgresMain
-
-#include "miscadmin.h"
-#include "access/xlog.h"
-#include "storage/ipc.h"
-#include "storage/proc.h"
-#include "utils/timestamp.h"
-#include "utils/guc.h"
-#include "pgstat.h"
-#include "replication/walsender.h"
-#include "libpq/pqformat.h"
+#if !defined(PGLITE_NATIVE_BUILD)
+#define pglite_set_proc_exit_jump(target, code_slot) ((void) 0)
+#define pglite_clear_proc_exit_jump() ((void) 0)
+#endif
 
 
 volatile bool send_ready_for_query = true;
@@ -109,10 +120,6 @@ volatile bool idle_session_timeout_enabled = false;
 
 #include "./pgl_capi.c"
 
-#include "../pglite/includes/pglite-native.h"
-
-#include <limits.h>
-
 /*
  * Ensure native startup/initdb are executed at most once per process.
  *
@@ -127,6 +134,130 @@ static char pgl_startup_prefix[PATH_MAX] = {0};
 static bool pgl_initdb_called = false;
 static int  pgl_initdb_rc = 0;
 
+static bool
+pgl_native_debug_enabled(void)
+{
+	static int cached = -1;
+	const char *value;
+
+	if (cached >= 0)
+		return cached != 0;
+
+	value = getenv("PGLITE_DEBUG");
+	if (value == NULL ||
+		value[0] == '\0' ||
+		strcmp(value, "0") == 0 ||
+		pg_strcasecmp(value, "false") == 0 ||
+		pg_strcasecmp(value, "off") == 0 ||
+		pg_strcasecmp(value, "no") == 0)
+		cached = 0;
+	else
+		cached = 1;
+
+	return cached != 0;
+}
+
+static const char *
+pgl_log_min_messages_setting(void)
+{
+	return pgl_native_debug_enabled() ?
+		"log_min_messages=debug1" :
+		"log_min_messages=fatal";
+}
+
+static void
+pgl_reset_initdb_pipe_state(void)
+{
+	if (IDB_PIPE_FP != NULL)
+	{
+		fflush(IDB_PIPE_FP);
+		fclose(IDB_PIPE_FP);
+		IDB_PIPE_FP = NULL;
+	}
+	IDB_STAGE = 0;
+}
+
+static void
+pgl_cleanup_initdb_pipe_files(void)
+{
+	pgl_reset_initdb_pipe_state();
+	if (IDB_PIPE_BOOT[0] != '\0')
+	{
+		remove(IDB_PIPE_BOOT);
+		IDB_PIPE_BOOT[0] = '\0';
+	}
+}
+
+static bool
+pgl_make_initdb_pipe_file(const char *dir, const char *prefix,
+						  char *out_path, size_t out_len)
+{
+	char tmpl[PATH_MAX];
+	int fd;
+	int len;
+
+	len = snprintf(tmpl, sizeof(tmpl), "%s/%s-XXXXXX", dir, prefix);
+	if (len < 0 || (size_t) len >= sizeof(tmpl))
+		return false;
+
+	fd = mkstemp(tmpl);
+	if (fd < 0)
+		return false;
+	close(fd);
+
+	if (strlcpy(out_path, tmpl, out_len) >= out_len)
+	{
+		remove(tmpl);
+		return false;
+	}
+
+	return true;
+}
+
+static bool
+pgl_prepare_initdb_pipe_files(void)
+{
+	char pipe_dir[PATH_MAX];
+	const char *prefix = getenv("PREFIX");
+	int len;
+
+	pgl_reset_initdb_pipe_state();
+	if (IDB_PIPE_BOOT[0] != '\0')
+		remove(IDB_PIPE_BOOT);
+	if (IDB_PIPE_SINGLE[0] != '\0')
+		remove(IDB_PIPE_SINGLE);
+	IDB_PIPE_BOOT[0] = '\0';
+	IDB_PIPE_SINGLE[0] = '\0';
+
+	if (prefix && prefix[0])
+	{
+		len = snprintf(pipe_dir, sizeof(pipe_dir), "%s/tmp", prefix);
+		if (len >= 0 && (size_t) len < sizeof(pipe_dir))
+		{
+			if (mkdir(pipe_dir, 0700) == 0 || errno == EEXIST)
+				goto have_dir;
+		}
+	}
+
+	if (strlcpy(pipe_dir, "/tmp", sizeof(pipe_dir)) >= sizeof(pipe_dir))
+		return false;
+
+have_dir:
+	if (!pgl_make_initdb_pipe_file(pipe_dir, "pglite-initdb-boot",
+								   IDB_PIPE_BOOT, sizeof(IDB_PIPE_BOOT)))
+		return false;
+
+	if (!pgl_make_initdb_pipe_file(pipe_dir, "pglite-initdb-single",
+								   IDB_PIPE_SINGLE, sizeof(IDB_PIPE_SINGLE)))
+	{
+		remove(IDB_PIPE_BOOT);
+		IDB_PIPE_BOOT[0] = '\0';
+		return false;
+	}
+
+	return true;
+}
+
 extern int pgl_run_single_user_session(int single_argc, char *single_argv[],
                                        const char *username, FILE *stream,
                                        bool close_stream);
@@ -134,6 +265,10 @@ extern int pgl_run_single_user_session(int single_argc, char *single_argv[],
 static void
 pgl_log_native_banner(void) {
     static bool printed = false;
+
+    if (!pgl_native_debug_enabled())
+        return;
+
     if (printed) {
         return;
     }
@@ -199,27 +334,34 @@ void pgl_backend() {
     print_bits(sizeof(pgl_idb_status), &pgl_idb_status);
 #endif
     if (!(pgl_idb_status & IDB_CALLED)) {
-        puts("# 336: initdb must be called before starting/resuming backend");
+        if (pgl_native_debug_enabled())
+            puts("# 336: initdb must be called before starting/resuming backend");
         //abort();
     }
 
-    if (async_restart) {
+	if (async_restart) {
 // old 487
 
 #if PGDEBUG
-        fprintf(stdout, "\n\n\n\n"
+		fprintf(stdout, "\n\n\n\n"
                 "=========================== BACKEND ====================================\n"
                 "# 346: FIXME: restarting in single mode after initdb with user '%s' instead of %s\n", PGUSER, getenv("PGUSER"));
         // main_post();
 #endif
-        setenv("PGUSER", PGUSER, 1);
-        char *single_argv[] = {
-            (char *)(WASM_PREFIX "/bin/postgres"),
+		/*
+		 * Bootstrap/initdb paths may leave exit callbacks registered; reset
+		 * them before entering the long-lived single-user session.
+		 */
+		on_exit_reset();
+
+		setenv("PGUSER", PGUSER, 1);
+		char *single_argv[] = {
+			(char *)(WASM_PREFIX "/bin/postgres"),
             "--single",
-            "-d", "1",
             "-B", "16", "-S", "512", "-f", "siobtnmh",
             "-D", (char *)PGDATA,
             "-F", "-O", "-j",
+            "-c", (char *)pgl_log_min_messages_setting(),
             (char *)WASM_PGOPTS,
             "template1",
             NULL
@@ -239,10 +381,10 @@ void pgl_backend() {
     char *single_argv[] = {
         g_argv[0],
         "--single",
-        "-d", "1",
         "-B", "16", "-S", "512", "-f", "siobtnmh",
         "-D", (char *)PGDATA,
         "-F", "-O", "-j",
+        "-c", (char *)pgl_log_min_messages_setting(),
         (char *)WASM_PGOPTS,
         getenv("PGDATABASE"),
         NULL
@@ -273,14 +415,15 @@ void pgl_backend() {
     }
 }
 
-// Native-specific: use setjmp to catch modified initdb exit path
-static jmp_buf initdb_exit_jmp;
+// Native-specific: catch backend proc_exit paths in initdb flow.
+static sigjmp_buf initdb_exit_jmp;
 static volatile int initdb_exit_code = 0;
 
 int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
     PDEBUG("# 412: pg_initdb()");
     optind = 1;
     pgl_idb_status |= IDB_FAILED;
+    bool initdb_failed = false;
 
     if (!chdir(PGDATA)) {
         if (access("PG_VERSION", F_OK) == 0) {
@@ -309,18 +452,33 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
 #if PGDEBUG
         fprintf(stderr, "# 439: pg_initdb db folder not found at : %s\n", PGDATA);
 #endif // PGDEBUG
-    }
+	}
 
-    // Native initdb implementation with valgrind tracing
-    fprintf(stderr, "# INFO: Running real pgl_initdb()\n");
+	if (!pgl_prepare_initdb_pipe_files())
+	{
+		fprintf(stderr,
+				"[pglite-native] ERROR: failed to create secure initdb pipe files\n");
+		initdb_failed = true;
+		goto initdb_done;
+	}
+
+	// Native initdb implementation with valgrind tracing
+	if (pgl_native_debug_enabled())
+		fprintf(stderr, "# INFO: Running real pgl_initdb()\n");
     
     // Set up exit handler for pgl_initdb_main
-    if (setjmp(initdb_exit_jmp) == 0) {
+    pglite_set_proc_exit_jump(&initdb_exit_jmp, &initdb_exit_code);
+    if (sigsetjmp(initdb_exit_jmp, 1) == 0) {
         pgl_initdb_main();
     } else {
         // Returned from pg_proc_exit via longjmp
-        fprintf(stderr, "# INFO: pg_proc_exit(%d) caught during initdb\n", (int)initdb_exit_code);
+        if (pgl_native_debug_enabled())
+            fprintf(stderr, "# INFO: pg_proc_exit(%d) caught during initdb\n",
+                    (int)initdb_exit_code);
+        if (initdb_exit_code != 0 && initdb_exit_code != 66)
+            initdb_failed = true;
     }
+    pglite_clear_proc_exit_jump();
 
 #if PGDEBUG
     fprintf(stderr, "\n\n# 444: " __FILE__ "pgl_initdb_main done\n");
@@ -328,45 +486,50 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
     PDEBUG("# 448:" __FILE__);
     
     /* save stdin and use previous initdb output to feed boot mode */
-    if (setjmp(initdb_exit_jmp) == 0) {
-        PDEBUG("# 450: restarting in boot mode for initdb");
-        if (freopen(IDB_PIPE_BOOT, "r", stdin) == NULL) {
-            fprintf(stderr, "Failed to reopen stdin\n");
+    if (!initdb_failed) {
+        pglite_set_proc_exit_jump(&initdb_exit_jmp, &initdb_exit_code);
+        if (sigsetjmp(initdb_exit_jmp, 1) == 0) {
+            PDEBUG("# 450: restarting in boot mode for initdb");
+            if (freopen(IDB_PIPE_BOOT, "r", stdin) == NULL) {
+                fprintf(stderr, "Failed to reopen stdin\n");
+            }
+
+            char *boot_argv[] = {
+                g_argv[0],
+                "--boot",
+                "-D", (char *)PGDATA,
+                "-c", (char *)pgl_log_min_messages_setting(),
+                (char *)WASM_PGOPTS,
+                "-X", "1048576",
+                NULL
+            };
+            int boot_argc = sizeof(boot_argv) / sizeof(char *) - 1;
+
+			set_pglocale_pgservice(boot_argv[0], PG_TEXTDOMAIN("initdb"));
+
+			optind = 1;
+			BootstrapModeMain(boot_argc, boot_argv, false);
+			fclose(stdin);
+			PDEBUG("# 479: initdb faking shutdown to complete WAL/OID states");
+			pgl_idb_status |= IDB_HASDB;
+			pgl_idb_status |= IDB_HASUSER;
+        } else {
+            // Returned from pg_proc_exit in bootstrap mode
+            if (pgl_native_debug_enabled())
+                fprintf(stderr, "# INFO: Bootstrap pg_proc_exit(%d) caught\n",
+                        (int)initdb_exit_code);
+            if (initdb_exit_code == 0 || initdb_exit_code == 66) {
+                pgl_idb_status |= IDB_HASDB;
+                pgl_idb_status |= IDB_HASUSER;
+            } else {
+                initdb_failed = true;
+            }
         }
-
-        char *boot_argv[] = {
-            g_argv[0],
-            "--boot",
-            "-D", (char *)PGDATA,
-            "-d", "3",
-            (char *)WASM_PGOPTS,
-            "-X", "1048576",
-            NULL
-        };
-        int boot_argc = sizeof(boot_argv) / sizeof(char *) - 1;
-
-        set_pglocale_pgservice(boot_argv[0], PG_TEXTDOMAIN("initdb"));
-
-        optind = 1;
-        BootstrapModeMain(boot_argc, boot_argv, false);
-        fclose(stdin);
-#if PGDEBUG
-        puts("BOOT FILE:");
-        puts(IDB_PIPE_BOOT);
-#else
-        remove(IDB_PIPE_BOOT);
-#endif
-        PDEBUG("# 479: initdb faking shutdown to complete WAL/OID states");
-        // pg_proc_exit(66); // Skip in native mode - causes memory issues
-        initdb_exit_code = 66;
-        longjmp(initdb_exit_jmp, 1);
-    } else {
-        // Returned from pg_proc_exit in bootstrap mode
-        fprintf(stderr, "# INFO: Bootstrap pg_proc_exit(%d) caught\n", (int)initdb_exit_code);
-        // Bootstrap completed successfully, mark as having database
-        pgl_idb_status |= IDB_HASDB;
-        pgl_idb_status |= IDB_HASUSER;
+        pglite_clear_proc_exit_jump();
     }
+
+    if (initdb_failed)
+        goto initdb_done;
 
     /* use previous initdb output to feed single mode */
 
@@ -380,9 +543,12 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
 
     async_restart = 1;
   initdb_done:;
-    pgl_idb_status |= IDB_CALLED;
+	pgl_idb_status |= IDB_CALLED;
+	pgl_cleanup_initdb_pipe_files();
 
-    if (optind > 0) {
+	if (initdb_failed) {
+		pgl_idb_status |= IDB_FAILED;
+    } else if (optind > 0) {
         /* RESET getopt */
         optind = 1;
         /* we did not fail, clear the default failed state */
@@ -391,6 +557,8 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
         PDEBUG("# 524: exiting on initdb-single error");
         // TODO raise js exception
     }
+    if ((pgl_idb_status & IDB_FAILED) != 0)
+        return -1;
     return pgl_idb_status;
 }                          // pgl_initdb
 
@@ -412,9 +580,11 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
  int EMSCRIPTEN_KEEPALIVE pgl_startup(int argc, char **argv) {
     int exit_code = 0;
      
-    // get default or set default if not set
-    PREFIX = setdefault("PREFIX", WASM_PREFIX);
-    argv[0] = strcat_alloc(PREFIX, "/bin/postgres");
+	// get default or set default if not set
+	PREFIX = setdefault("PREFIX", WASM_PREFIX);
+	argv[0] = strcat_alloc(PREFIX, "/bin/postgres");
+	if (argv[0] == NULL)
+		return -1;
 
     mkdirp("/tmp");
     mkdirp(PREFIX);
@@ -432,8 +602,9 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
     /* temp override for inidb */
     setenv("PGUSER", WASM_USERNAME, 1);
 
-    strconcat(tmpstr, PREFIX, "/base");
-    PGDATA = setdefault("PGDATA", tmpstr);
+	if (!strconcat_s(tmpstr, sizeof(tmpstr), PREFIX, "/base"))
+		return -1;
+	PGDATA = setdefault("PGDATA", tmpstr);
 
 
 #if PGDEBUG
@@ -449,8 +620,9 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
             argv[0], PGUSER, PGDATA, getenv("PGDATABASE")));
 #endif
     progname = get_progname(argv[0]);
-    g_argv = argv;
-    g_argc = argc;
+    g_argv_stable[0] = argv[0];
+    g_argv = g_argv_stable;
+    g_argc = 1;
 
     return exit_code;
 }
@@ -502,17 +674,23 @@ pgl_run_single_user_from_stream(FILE *stream, const char *dbname,
     const char *target_user = pgl_resolve_username(username);
     char *data_dir = pgl_resolve_datadir();
 
-    char *single_argv[] = {
-        pgl_resolve_progname(),
-        "--single",
-        "-d", "1",
-        "-B", "16", "-S", "512", "-f", "siobtnmh",
-        "-D", data_dir,
-        "-F", "-O", "-j",
-        (char *)WASM_PGOPTS,
-        (char *)target_db,
-        NULL
-    };
+	char *single_argv[] = {
+		pgl_resolve_progname(),
+		"--single",
+		"-B", "16", "-S", "512", "-f", "siobtnmh",
+		"-D", data_dir,
+		"-F", "-O", "-j",
+		"-c", (char *)pgl_log_min_messages_setting(),
+		(char *)WASM_PGOPTS,
+		/*
+		 * Runtime query path must keep ERROR recoverable; bootstrap/initdb
+		 * can still use ExitOnAnyError semantics via their own argv paths.
+		 */
+		"-c", "exit_on_error=false",
+		"-c", "search_path=public,pg_catalog",
+		(char *)target_db,
+		NULL
+	};
     int single_argc = (int)(sizeof(single_argv) / sizeof(char *)) - 1;
 
     return pgl_run_single_user_session(single_argc, single_argv,
@@ -613,4 +791,3 @@ int EMSCRIPTEN_KEEPALIVE pgl_closed(void) {
      */
     return (pgl_idb_status & IDB_CALLED) ? 0 : 1;
 }
-

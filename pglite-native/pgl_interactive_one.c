@@ -108,7 +108,7 @@ volatile bool is_wire = true;
 extern void pq_startmsgread(void);
 
 void EMSCRIPTEN_KEEPALIVE
-clear_error() {
+clear_error(void) {
     error_context_stack = NULL;
     HOLD_INTERRUPTS();
 

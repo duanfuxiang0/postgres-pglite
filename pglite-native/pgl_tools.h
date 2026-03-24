@@ -25,10 +25,11 @@ bool startswith(const char *str, const char *prefix) {
 #endif
 
 void
-strconcat(char*p, const char *head, const char *tail) {
+strconcat(char *p, const char *head, const char *tail)
+{
     int   len;
 
-    len = strnlen(head, STROPS_BUF );
+    len = strnlen(head, STROPS_BUF);
     p = memcpy(p, head, len);
     p += len;
 
@@ -36,7 +37,35 @@ strconcat(char*p, const char *head, const char *tail) {
     p = memcpy(p, tail, len);
     p += len;
     *p = '\0';
+}
 
+bool
+strconcat_s(char *dst, size_t dstlen, const char *head, const char *tail)
+{
+    size_t hlen;
+    size_t tlen;
+
+    if (dst == NULL || dstlen == 0)
+        return false;
+
+    if (head == NULL)
+        head = "";
+    if (tail == NULL)
+        tail = "";
+
+    hlen = strnlen(head, dstlen - 1);
+    memcpy(dst, head, hlen);
+    dst[hlen] = '\0';
+    if (head[hlen] != '\0')
+        return false;
+
+    tlen = strnlen(tail, dstlen - hlen - 1);
+    memcpy(dst + hlen, tail, tlen);
+    dst[hlen + tlen] = '\0';
+    if (tail[tlen] != '\0')
+        return false;
+
+    return true;
 }
 
 char *
@@ -48,14 +77,16 @@ setdefault(const char* key, const char *value) {
 char *
 strcat_alloc(const char *head, const char *tail) {
     char buf[STROPS_BUF];
-    strconcat( &buf[0], head, tail);
+    if (!strconcat_s(&buf[0], sizeof(buf), head, tail))
+        return NULL;
     return strdup((const char *)&buf[0]);
 }
 
 void
 mksub_dir(const char *dir,const char *sub) {
     char buf[STROPS_BUF];
-    strconcat(&buf[0], dir, sub);
+    if (!strconcat_s(&buf[0], sizeof(buf), dir, sub))
+        return;
     mkdirp(&buf[0]);
 }
 
@@ -77,7 +108,5 @@ print_bits(size_t const size, void const * const ptr)
     puts("");
 }
 #endif // PGDEBUG
-
-
 
 

@@ -44,6 +44,9 @@ lib*.pc
 /tmp_install/
 /portlock/
 /dist
+/dist-run*/
+/dist-user/
+/local-shell-prefix/
 
 # emscripten build excludes
 *.js

@@ -66,6 +66,24 @@ extern PGDLLIMPORT bool proc_exit_inprogress;
 extern PGDLLIMPORT bool shmem_exit_inprogress;
 #if defined(__PGLITE__)
 extern void pg_proc_exit(int code);
+#if defined(PGLITE_NATIVE_BUILD)
+typedef enum PgliteTerminationKind
+{
+	PGLITE_TERM_NONE = 0,
+	PGLITE_TERM_PROC_EXIT,
+	PGLITE_TERM_PANIC
+} PgliteTerminationKind;
+
+extern void pglite_set_proc_exit_jump(sigjmp_buf *target,
+									  volatile int *exit_code_target);
+extern void pglite_clear_proc_exit_jump(void);
+extern void pglite_jump_for_panic(void) pg_attribute_noreturn();
+extern void pglite_reset_last_termination(void);
+extern bool pglite_consume_last_termination(PgliteTerminationKind *kind,
+											 int *exit_code);
+extern void pglite_reset_last_proc_exit(void);
+extern bool pglite_consume_last_proc_exit(int *exit_code);
+#endif
 #else
 extern void proc_exit(int code) pg_attribute_noreturn();
 #endif

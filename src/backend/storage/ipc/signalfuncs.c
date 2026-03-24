@@ -126,6 +126,12 @@ pg_signal_backend(int pid, int sig)
 Datum
 pg_cancel_backend(PG_FUNCTION_ARGS)
 {
+#if defined(__PGLITE__)
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_cancel_backend() is not supported in embedded pglite runtime")));
+#endif
+
 	int			r = pg_signal_backend(PG_GETARG_INT32(0), SIGINT);
 
 	if (r == SIGNAL_BACKEND_NOSUPERUSER)
@@ -220,6 +226,12 @@ pg_wait_until_termination(int pid, int64 timeout)
 Datum
 pg_terminate_backend(PG_FUNCTION_ARGS)
 {
+#if defined(__PGLITE__)
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_terminate_backend() is not supported in embedded pglite runtime")));
+#endif
+
 	int			pid;
 	int			r;
 	int			timeout;		/* milliseconds */

@@ -1,5 +1,9 @@
 #include <setjmp.h>
 
+#ifdef PGLITE_NATIVE_BUILD
+#include "pglite/result_hook.h"
+#endif
+
 volatile int sf_connected = 0;
 FILE * single_mode_feed = NULL;
 volatile bool inloop = false;
@@ -9,6 +13,7 @@ bool repl = false;
 int pgl_run_single_user_session(int single_argc, char *single_argv[],
                                 const char *username, FILE *stream,
                                 bool close_stream);
+void main_post(void);
 
 void pgl_shutdown() {
     PDEBUG("# 11:" __FILE__": pgl_shutdown");
@@ -112,11 +117,11 @@ pgl_process_sql_stream(FILE *stream) {
     }
 #endif
 // ???
-        if (ignore_till_sync && firstchar != EOF)
-            continue;
+	        if (ignore_till_sync && firstchar != EOF)
+	            continue;
 
-        #include "pg_proto.c"
-    }
+	        #include "pg_proto.c"
+	    }
     PDEBUG("# 115: interactive_file: end");
     return 0;
 }
@@ -125,6 +130,29 @@ void interactive_file() {
     if (single_mode_feed == NULL)
         return;
     pgl_process_sql_stream(single_mode_feed);
+}
+
+static const char *
+pgl_single_argv_dbname(int single_argc, char *single_argv[])
+{
+    if (single_argc <= 0 || single_argv == NULL)
+        return "";
+
+	if (single_argv[single_argc - 1] == NULL)
+		return "";
+
+	return single_argv[single_argc - 1];
+}
+
+static void
+pgl_single_session_cleanup(FILE *prev_feed, FILE *feed, bool should_close,
+						   bool jump_installed)
+{
+	single_mode_feed = prev_feed;
+	if (should_close && feed != NULL)
+		fclose(feed);
+	if (jump_installed)
+		pglite_clear_proc_exit_jump();
 }
 
 void
@@ -140,9 +168,20 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 {
     /* One stand-alone backend per process; re-entering initialization is unsafe. */
     static bool single_session_initialized = false;
+    static bool single_session_identity_locked = false;
+    static char locked_dbname[NAMEDATALEN] = {0};
+    static char locked_username[NAMEDATALEN] = {0};
+    volatile int proc_exit_code = 0;
+    sigjmp_buf proc_exit_jmp;
+	bool jump_installed = false;
+	const char *requested_dbname = pgl_single_argv_dbname(single_argc, single_argv);
+	const char *requested_username = (username && username[0]) ? username : "";
+	bool from_default_pipe = (stream == NULL);
+	bool prev_allow_system_table_mods = false;
 
-    FILE *feed = stream;
-    bool should_close = close_stream;
+	FILE *feed = stream;
+	bool should_close = close_stream;
+	FILE *prev_feed = single_mode_feed;
 
     if (feed == NULL)
     {
@@ -157,14 +196,98 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
                  errmsg("failed to open single-user SQL feed")));
         return -1;
     }
+
+    pglite_set_proc_exit_jump(&proc_exit_jmp, &proc_exit_code);
+    jump_installed = true;
+	if (sigsetjmp(proc_exit_jmp, 1) != 0)
+	{
+		pgl_single_session_cleanup(prev_feed, feed, should_close, jump_installed);
+		jump_installed = false;
+		fprintf(stderr,
+				"[pglite-native] ERROR: proc_exit(%d) escaped single-user session\n",
+				(int) proc_exit_code);
+        return -1;
+    }
+
+    if (single_session_initialized && single_session_identity_locked)
+	{
+		if (strcmp(locked_dbname, requested_dbname) != 0 ||
+			strcmp(locked_username, requested_username) != 0)
+		{
+			pgl_single_session_cleanup(prev_feed, feed, should_close,
+									   jump_installed);
+			jump_installed = false;
+			fprintf(stderr,
+					"[pglite-native] ERROR: session already bound to db=\"%s\" user=\"%s\"; "
+					"requested db=\"%s\" user=\"%s\"\n",
+                    locked_dbname, locked_username,
+                    requested_dbname, requested_username);
+            return -1;
+        }
+    }
     /*
      * Heavy-weight backend initialization. Run this only once per process;
      * subsequent calls will just reuse the existing backend and process
      * additional SQL from the provided stream.
      */
-    if (!single_session_initialized)
-    {
-        const char *dbname = NULL;
+		if (!single_session_initialized)
+		{
+			/*
+			 * initdb/bootstrap can leave us with an already-live standalone backend.
+			 * Reuse it directly instead of attempting a second full initialization.
+			 */
+			if (MyProc != NULL)
+			{
+			if (MessageContext == NULL)
+				MessageContext = AllocSetContextCreate(TopMemoryContext,
+													   "MessageContext",
+													   ALLOCSET_DEFAULT_SIZES);
+
+			if (row_description_context == NULL)
+			{
+				row_description_context =
+					AllocSetContextCreate(TopMemoryContext,
+										  "RowDescriptionContext",
+										  ALLOCSET_DEFAULT_SIZES);
+				MemoryContextSwitchTo(row_description_context);
+				initStringInfo(&row_description_buf);
+				MemoryContextSwitchTo(TopMemoryContext);
+			}
+
+			/*
+			 * initdb/bootstrap leaves the process in a quasi-standalone state.
+			 * Mirror pgl_backend() post-init flags before serving SQL.
+			 */
+			IsPostmasterEnvironment = true;
+			IgnoreSystemIndexes = true;
+			if (IsBootstrapProcessingMode() || IsInitProcessingMode())
+				SetProcessingMode(NormalProcessing);
+			if (!from_default_pipe)
+				SetConfigOption("search_path", "public,pg_catalog",
+								PGC_SUSET, PGC_S_CLIENT);
+			/*
+			 * Rebuild catalog/relcache view after bootstrap replay state.
+			 */
+			InvalidateSystemCaches();
+			if (TransamVariables != NULL &&
+				TransamVariables->nextOid < ((Oid) FirstNormalObjectId))
+			{
+				/* next OID range will be fixed lazily in GetNewObjectId() */
+			}
+
+			/* Ensure query loop starts from a clean command/transaction state. */
+			xact_started = false;
+			ignore_till_sync = false;
+			send_ready_for_query = true;
+
+			strlcpy(locked_dbname, requested_dbname, sizeof(locked_dbname));
+			strlcpy(locked_username, requested_username, sizeof(locked_username));
+			single_session_identity_locked = true;
+			single_session_initialized = true;
+		}
+		else
+		{
+			const char *dbname = NULL;
 
 #if PGDEBUG
         printf("# 123: RePostgresSingleUserMain progname=%s for %s feed=%s\n",
@@ -172,102 +295,163 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
                feed == stream ? "<custom>" : IDB_PIPE_SINGLE);
 #endif
 
-        /* Parse command-line options. */
-        process_postgres_switches(single_argc, single_argv, PGC_POSTMASTER, &dbname);
+        main_post();
+
+		/*
+		 * Ensure frontend/backend process scaffolding is initialized even when
+		 * pgl_initdb() fast-paths on an existing data directory.
+		 */
+		InitStandaloneProcess(single_argv[0]);
+		InitializeGUCOptions();
+
+		/* Parse command-line options. */
+		process_postgres_switches(single_argc, single_argv, PGC_POSTMASTER,
+								  &dbname);
 #if PGDEBUG
-        printf("# 134: dbname=%s\n", dbname);
+		printf("# 134: dbname=%s\n", dbname);
 #endif
-        LocalProcessControlFile(false);
+		if (!SelectConfigFiles(userDoption, progname))
+			ereport(ERROR,
+					(errmsg("could not load PostgreSQL configuration")));
+		checkDataDir();
+		ChangeToDataDir();
+		LocalProcessControlFile(false);
 
-        process_shared_preload_libraries();
+		process_shared_preload_libraries();
+		InitializeMaxBackends();
 
-        // ? IgnoreSystemIndexes = true;
-        IgnoreSystemIndexes = false;
-        process_shmem_requests();
+		/* ? IgnoreSystemIndexes = true; */
+		IgnoreSystemIndexes = false;
+		process_shmem_requests();
 
-        InitializeShmemGUCs();
+		InitializeShmemGUCs();
 
-        InitializeWalConsistencyChecking();
+		InitializeWalConsistencyChecking();
+		CreateSharedMemoryAndSemaphores();
+		if (MyProc == NULL)
+			InitProcess();
 
-        PgStartTime = GetCurrentTimestamp();
+		PgStartTime = GetCurrentTimestamp();
 
-        SetProcessingMode(InitProcessing);
-        PDEBUG("# 153: Re-InitPostgres");
-        if (am_walsender)
-            PDEBUG("# 155: am_walsender == true");
-        //      BaseInit();
+		SetProcessingMode(InitProcessing);
+		PDEBUG("# 153: Re-InitPostgres");
+		if (am_walsender)
+			PDEBUG("# 155: am_walsender == true");
+		BaseInit();
 
-        InitPostgres(dbname, InvalidOid,    /* database to connect to */
-                     username, InvalidOid,  /* role to connect as */
-                     (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
-                     NULL);                 /* no out_dbname */
+		InitPostgres(dbname, InvalidOid,	/* database to connect to */
+					 username, InvalidOid,	/* role to connect as */
+					 (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
+					 NULL);					/* no out_dbname */
 
-        PDEBUG("# 164:" __FILE__);
+        strlcpy(locked_dbname,
+                requested_dbname,
+                sizeof(locked_dbname));
+        strlcpy(locked_username, requested_username, sizeof(locked_username));
+        single_session_identity_locked = true;
 
-        SetProcessingMode(NormalProcessing);
+		PDEBUG("# 164:" __FILE__);
 
-        BeginReportingGUCOptions();
+		SetProcessingMode(NormalProcessing);
 
-        if (IsUnderPostmaster && Log_disconnections)
-            on_proc_exit(log_disconnections, 0);
+		BeginReportingGUCOptions();
 
-        pgstat_report_connect(MyDatabaseId);
+		if (IsUnderPostmaster && Log_disconnections)
+			on_proc_exit(log_disconnections, 0);
 
-        /* Perform initialization specific to a WAL sender process. */
-        if (am_walsender)
-            InitWalSender();
+		pgstat_report_connect(MyDatabaseId);
 
-        if (whereToSendOutput != DestRemote)
-            whereToSendOutput = DestDebug;
+		/* Perform initialization specific to a WAL sender process. */
+		if (am_walsender)
+			InitWalSender();
 
-        if (whereToSendOutput == DestDebug)
-            printf("\nPostgreSQL stand-alone backend %s\n", PG_VERSION);
+			if (whereToSendOutput != DestRemote)
+				whereToSendOutput = DestDebug;
 
-        /*
-         * Create the memory context we will use in the main loop.
-         *
-         * MessageContext is reset once per iteration of the main loop, ie,
-         * upon completion of processing of each command message from the
-         * client.
-         */
-        MessageContext = AllocSetContextCreate(TopMemoryContext,
-                                               "MessageContext",
-                                               ALLOCSET_DEFAULT_SIZES);
+			if (whereToSendOutput == DestDebug &&
+				pglite_debug_enabled_runtime())
+				printf("\nPostgreSQL stand-alone backend %s\n", PG_VERSION);
 
-        /*
-         * Create memory context and buffer used for RowDescription messages.
-         * As SendRowDescriptionMessage(), via exec_describe_statement_message(),
-         * is frequently executed for every single statement, we don't want to
-         * allocate a separate buffer every time.
-         */
-        row_description_context =
-            AllocSetContextCreate(TopMemoryContext,
-                                  "RowDescriptionContext",
-                                  ALLOCSET_DEFAULT_SIZES);
-        MemoryContextSwitchTo(row_description_context);
-        initStringInfo(&row_description_buf);
-        MemoryContextSwitchTo(TopMemoryContext);
+		/*
+		 * Create the memory context we will use in the main loop.
+		 *
+		 * MessageContext is reset once per iteration of the main loop, ie,
+		 * upon completion of processing of each command message from the
+		 * client.
+		 */
+		MessageContext = AllocSetContextCreate(TopMemoryContext,
+											   "MessageContext",
+											   ALLOCSET_DEFAULT_SIZES);
+
+		/*
+		 * Create memory context and buffer used for RowDescription messages.
+		 * As SendRowDescriptionMessage(), via exec_describe_statement_message(),
+		 * is frequently executed for every single statement, we don't want to
+		 * allocate a separate buffer every time.
+		 */
+		row_description_context =
+			AllocSetContextCreate(TopMemoryContext,
+								  "RowDescriptionContext",
+								  ALLOCSET_DEFAULT_SIZES);
+		MemoryContextSwitchTo(row_description_context);
+		initStringInfo(&row_description_buf);
+		MemoryContextSwitchTo(TopMemoryContext);
 
 #define INITDB_SINGLE
+#ifdef PGLITE_NATIVE_BUILD
+        /*
+         * When the native C API installs a protocol hook, it wraps query
+         * execution in a PG_TRY/PG_CATCH. In that mode we must *not* swallow
+         * ERRORs here, otherwise the C API cannot detect failures.
+         */
+        if (!pglite_proto_hook_active())
+        {
 #include "pgl_sjlj.c"
+        }
+#else
+#include "pgl_sjlj.c"
+#endif
 #undef INITDB_SINGLE
 
-        single_session_initialized = true;
-    }
+			single_session_initialized = true;
+		}
+	}
 
-    if (!ignore_till_sync)
-        send_ready_for_query = true;	/* initially, or after error */
+	if (!ignore_till_sync)
+		send_ready_for_query = true;	/* initially, or after error */
 
-    FILE *prev_feed = single_mode_feed;
-    single_mode_feed = feed;
-    pgl_process_sql_stream(feed);
-    single_mode_feed = prev_feed;
+	prev_allow_system_table_mods = allowSystemTableMods;
+	if (from_default_pipe)
+		allowSystemTableMods = true;
 
-    if (should_close && feed)
-        fclose(feed);
+	/*
+	 * Embedded steady-state query path expects regular SQL ERROR to be
+	 * recoverable. initdb/bootstrap may run with ExitOnAnyError=true, but
+	 * runtime operations must not inherit that sticky mode.
+	 */
+	ExitOnAnyError = false;
 
-    PDEBUG("# 248: no line-repl requested, exiting and keeping runtime alive");
-    return 0;
+	PG_TRY();
+	{
+		single_mode_feed = feed;
+		pgl_process_sql_stream(feed);
+		allowSystemTableMods = prev_allow_system_table_mods;
+		pgl_single_session_cleanup(prev_feed, feed, should_close,
+								   jump_installed);
+		jump_installed = false;
+	}
+	PG_CATCH();
+	{
+		allowSystemTableMods = prev_allow_system_table_mods;
+		pgl_single_session_cleanup(prev_feed, feed, should_close,
+								   jump_installed);
+		jump_installed = false;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	PDEBUG("# 248: no line-repl requested, exiting and keeping runtime alive");
+	return 0;
 }
 
 int
@@ -438,7 +622,8 @@ PDEBUG("# 167");
 	}
 
 	/* Welcome banner for standalone case */
-	if (whereToSendOutput == DestDebug)
+	if (whereToSendOutput == DestDebug &&
+		pglite_debug_enabled_runtime())
 		printf("\nPostgreSQL stand-alone backend %s\n", PG_VERSION);
 
 	/*
@@ -460,5 +645,3 @@ PDEBUG("# 167");
 	initStringInfo(&row_description_buf);
 	MemoryContextSwitchTo(TopMemoryContext);
 } // AsyncPostgresSingleUserMain
-
-

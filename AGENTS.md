@@ -1,169 +1,115 @@
 # AGENTS.md
 
-This document contains guidelines for agentic coding tools working on this PostgreSQL PGLite codebase.
+This file provides guidance for agentic coding tools working in this
+repository.
 
-## Build, Lint, and Test Commands
+## Project Snapshot
 
-### Building PGLite
+`postgres-pglite` is a PostgreSQL fork for embedded, single-process use.
+Current active work is based on the `pglite/REL_17_9` line.
+
+Main build targets:
+
+- `pglite-native/`: native shared library (`dist/lib/pglite.so`)
+- `pglite-wasm/`: WASM/Emscripten build
+
+## Preferred Build Workflow
+
+Use `build.sh` as the primary entrypoint for native development:
+
 ```bash
-# Configure the project (run if config.status doesn't exist or is stale)
-./configure --host aarch64-unknown-linux-gnu --disable-spinlocks \
-  --disable-largefile --without-llvm --without-pam --with-openssl=no \
-  --without-readline --without-icu --with-includes=$INSTALL_PREFIX/include \
-  --with-libraries=$INSTALL_PREFIX/lib --with-uuid=ossp --with-zlib \
-  --with-libxml --with-libxslt --with-template=emscripten
-
-# Build the project
-make -j
-
-# Build PGLite specifically
-make -C src/backend postgres-pglite
-
-# Build native libpglite.so
-PGLITE_BUILD_MODE=so make -j
+./build.sh          # full build + native tests
+./build.sh build    # build only
+./build.sh test     # run native tests (requires prior build)
+./build.sh clean    # clean dist + native test artifacts
 ```
 
-### Building WASM PGLite
+Useful environment flags:
+
 ```bash
-./build-pglite.sh
+DEBUG=true ./build.sh
+JOBS=16 ./build.sh build
+SKIP_TESTS=true ./build.sh
+FORCE_CONFIGURE=true ./build.sh build
 ```
 
-### Building Native PGLite
+## Testing
+
+Primary test path:
+
 ```bash
-./build-libpglite.sh
+./build.sh test
 ```
 
-### Testing
+This runs all `native-tests/t_*.c` binaries and writes per-test logs to
+`/tmp/pglite-test-<name>.log` on failure.
+
+Manual test execution example:
+
 ```bash
-# Run regression tests
+PGLITE_NATIVE_DIST="$(pwd)/dist" ./native-tests/t_smoke
+```
+
+PostgreSQL regression tests remain useful for core changes:
+
+```bash
 make -C src/test/regress check
-
-# Run single regression test
 cd src/test/regress && ./runtest single <testname>
-
-# Run all standard tests
-make check
-
-# Run specific test module
-make -C src/test/modules/<module_name> check
-
-# Run installation check tests
-make installcheck
-
-# Native pglite example test
-cd native-example && make && ./test_sql_minimal
 ```
 
-**Note:** Tests are automatically skipped when PORTNAME=emscripten (see src/test/Makefile)
+## Architecture Notes
 
-## Code Style Guidelines
+Core pglite integration points:
 
-### File Organization
-- Backend C files start with `#include "postgres.h"` first
-- Frontend C files start with `#include "postgres_fe.h"`
-- Standard system headers follow postgres.h/postgres_fe.h
-- Use relative paths for local includes (e.g., `#include "lib/stringinfo.h"`)
-- Keep include order: postgres.h -> system headers -> local headers
+- protocol hooks:
+  `src/backend/utils/pglite_proto_hook.c`,
+  `src/include/pglite/result_hook.h`
+- fatal/exit interception:
+  `src/backend/storage/ipc/ipc.c`,
+  `src/backend/utils/error/elog.c`
+- embedded initdb:
+  `src/bin/initdb/initdb.c`
 
-### Indentation and Formatting
-- **Use tabs for indentation** (4 spaces per tab width)
-- Line width: 78 characters (fill-column)
-- C files use BSD-style formatting
-- Use spaces for alignment within lines
+Native composition model:
 
-### Naming Conventions
-- **Functions**: `module_action()` or `ModuleAction()` - e.g., `CheckDims()`, `heap_form_tuple()`
-- **Types**: `TypeName` with typedef - e.g., `Vector`, `pglite_db_internal`
-- **Macros**: `UPPER_CASE` - e.g., `STATE_DIMS`, `CreateStateDatums`
-- **Variables**: `snake_case` - e.g., `column_count`, `row_capacity`
-- **Constants**: `UPPER_CASE` or `kConstant` - e.g., `PATH_MAX`
-- **File names**: `snake_case.c` / `snake_case.h`
+- `pglite-native/pg_main.c` is a single compilation unit that includes
+  PostgreSQL main loop and pglite native files.
+- public C API lives in `pglite/includes/pglite.h`.
 
-### Error Handling
-- Use PostgreSQL's `ereport()` for errors with error codes:
-  ```c
-  ereport(ERROR,
-          (errcode(ERRCODE_DATA_EXCEPTION),
-           errmsg("different vector dimensions %d and %d", a->dim, b->dim)));
-  ```
-- Use `elog()` for simpler logging without error codes
-- Wrap operations in `PG_TRY(); ... PG_CATCH(); ... PG_END_TRY();` blocks
-- Use `sigsetjmp`/`siglongjmp` for exception handling (see pglite-native/pgl_sjlj.c)
+Current runtime constraints:
 
-### Memory Management
-- Always use PostgreSQL's memory contexts: `palloc()`, `palloc0()`, `pfree()`
-- Never use standard malloc/free directly in backend code
-- Create dedicated memory contexts for subsystems
-- Clean up memory contexts explicitly: `MemoryContextDelete()`
-- Use MemoryContextSwitchTo() to change active context
+- single process / single database prefix
+- session identity is locked after first SQL execution
+- synchronous execution model
+- non-reentrant protocol hook usage
 
-### Type Safety
-- Include proper headers: `postgres.h` includes `pg_config.h`, `c.h`, etc.
-- Use PostgreSQL-specific types: `int32`, `int64`, `bool`, `Oid`, `Datum`
-- Use `Assert()` for debug-time checks (removed in release builds)
-- Cast explicitly when needed: `(int32)variable`
+## RFC And Design Docs
 
-### Comments
-- Use `/* */` for multi-line comments
-- Use `//` sparingly (C99 support is available)
-- Add function header comments describing purpose, parameters, return values
-- Add module-level comments at top of files describing purpose
-- Keep comments concise and relevant
+Design docs are under `rfcs/`, including:
 
-### PostgreSQL-Specific Patterns
-- Function declarations need prototypes (check `-Wmissing-prototypes`)
-- Use `PG_MODULE_MAGIC;` in extension modules
-- Mark exported symbols with appropriate visibility attributes
-- Use `__attribute__((visibility("default")))` for pglite API exports
-- Define macros before using in code
-- Use `#if PG_VERSION_NUM >= 160000` for version-specific code
+- `0000-template.md`
+- `0001` to `0005` runtime RFC series
+- `000x-native-runtime-layout.md`
+- `minimal-closed-loop-plan.md`
+- `native_shell_rfc.md`
 
-### PGLite-Specific Guidelines
-- Check for `__PGLITE__` or `PGLITE_NATIVE_BUILD` defines
-- Use `PGDLLIMPORT` for cross-platform imports
-- Handle both WASM and native builds with preprocessor conditionals
-- Keep the C API clean and simple (see pglite/includes/pglite.h)
-- Use protocol hooks for result interception when needed
-- Maintain single-user mode semantics for embedded operation
+When implementing behavior covered by these docs, update the corresponding
+RFC in the same change set.
 
-### Common Pitfalls to Avoid
-- Don't mix malloc/free with palloc/pfree
-- Don't ignore ereport() warnings
-- Don't forget to check for NULL after palloc()
-- Don't use variable-length arrays (disabled via -Werror=vla)
-- Don't declare functions after statements (disabled via -Wno-declaration-after-statement)
-- Don't assume specific integer sizes without int32/int64 types
+## Code Style
 
-### File Header Template
-```c
-/*-------------------------------------------------------------------------
- *
- * filename.c
- *	  Brief description of what this file does
- *
- * More detailed explanation...
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- *
- * IDENTIFICATION
- *	  src/path/to/filename.c
- *
- *-------------------------------------------------------------------------
- */
-```
+- use tabs for indentation in C sources (PostgreSQL style)
+- backend includes start with `#include "postgres.h"`
+- frontend includes start with `#include "postgres_fe.h"`
+- include order: PostgreSQL header, system headers, local headers
+- use `ereport()`/`elog()` for errors
+- use PostgreSQL memory APIs (`palloc`, `pfree`, memory contexts), not
+  `malloc`/`free` in backend code
+- avoid variable-length arrays
 
-### Extension Development
-- Extension code goes in `contrib/` or `pglite/` directories
-- Use `PG_MODULE_MAGIC;` at top of extension source
-- Implement `_PG_init()` for initialization
-- Follow PGXS conventions for Makefiles
-- Provide SQL control files with .sql extension
-- Include expected output files for tests in expected/
+## Working Rules
 
-### Testing Guidelines
-- Write regression tests in SQL format
-- Place test files in appropriate test directories
-- Include expected output matching SQL test results
-- Test both success and error paths
-- Clean up test data after completion
+- do not discard unrelated local changes in a dirty working tree
+- avoid destructive git commands unless explicitly requested
+- keep modifications localized; prefer pglite-native and hook boundaries
+- treat `references/` as read-only

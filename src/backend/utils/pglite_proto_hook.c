@@ -10,8 +10,18 @@ int
 pglite_proto_install_hook(PgliteProtoHook *hook)
 {
 #ifdef PGLITE_NATIVE_BUILD
+    if (hook == NULL)
+        return 0;
+
+    /*
+     * v1 only supports one active hook at a time; reject re-entrant install
+     * instead of silently replacing the existing hook.
+     */
+    if (current_hook != NULL)
+        return 0;
+
     current_hook = hook;
-    return hook != NULL;
+    return 1;
 #else
     (void) hook;
     return 0;
@@ -91,5 +101,4 @@ pglite_proto_emit_error(const char *message)
     (void) message;
 #endif
 }
-
 

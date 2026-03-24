@@ -39,6 +39,15 @@
     #define PG_DYNSHMEM_DIR					"/tmp/pglite"
     #define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
 
+#elif defined(__PGLITE__) && defined(PGLITE_NATIVE_BUILD)
+    #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_MMAP
+    #define USE_DSM_POSIX
+    #define USE_DSM_MMAP
+    extern PGDLLIMPORT int dynamic_shared_memory_type;
+    extern PGDLLIMPORT int min_dynamic_shared_memory;
+    #define PG_DYNSHMEM_DIR					"/tmp/pglite"
+    #define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
+
 #elif defined(__PGLITE__)
     #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_POSIX
     #define USE_DSM_POSIX

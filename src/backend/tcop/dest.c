@@ -40,6 +40,9 @@
 #include "executor/tstoreReceiver.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#ifdef PGLITE_NATIVE_BUILD
+#include "pglite/result_hook.h"
+#endif
 
 
 /* ----------------
@@ -176,13 +179,22 @@ EndCommand(const QueryCompletion *qc, CommandDest dest, bool force_undecorated_o
 		case DestRemote:
 		case DestRemoteExecute:
 		case DestRemoteSimple:
-
 			len = BuildQueryCompletionString(completionTag, qc,
 											 force_undecorated_output);
 			pq_putmessage(PqMsg_CommandComplete, completionTag, len + 1);
+			break;
 
 		case DestNone:
+			break;
+
 		case DestDebug:
+#ifdef PGLITE_NATIVE_BUILD
+			(void) BuildQueryCompletionString(completionTag, qc,
+											  force_undecorated_output);
+			pglite_proto_emit_command_complete(completionTag);
+#endif
+			break;
+
 		case DestSPI:
 		case DestTuplestore:
 		case DestIntoRel:

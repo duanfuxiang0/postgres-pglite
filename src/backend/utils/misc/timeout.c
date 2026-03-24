@@ -15,6 +15,9 @@
 #include "postgres.h"
 
 #include <sys/time.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 #include "miscadmin.h"
 #include "storage/latch.h"
@@ -112,6 +115,25 @@ find_active_timeout(TimeoutId id)
  */
 
 bool insert_timeout_warned = false;
+
+#if defined(__PGLITE__)
+static bool
+pglite_timeout_debug_enabled(void)
+{
+	const char *value = getenv("PGLITE_DEBUG");
+
+	if (value == NULL ||
+		value[0] == '\0' ||
+		strcmp(value, "0") == 0 ||
+		strcasecmp(value, "false") == 0 ||
+		strcasecmp(value, "off") == 0 ||
+		strcasecmp(value, "no") == 0)
+		return false;
+
+	return true;
+}
+#endif
+
 static void
 insert_timeout(TimeoutId id, int index)
 {
@@ -120,7 +142,8 @@ insert_timeout(TimeoutId id, int index)
     if (!insert_timeout_warned) //(index<0)
     {
         insert_timeout_warned = true;
-        fprintf(stderr, "# 117(FATAL): insert_timeout(TimeoutId id=%d, int index=%d): " __FILE__ "\n", id, index);
+        if (pglite_timeout_debug_enabled())
+            fprintf(stderr, "# 117(FATAL): insert_timeout(TimeoutId id=%d, int index=%d): " __FILE__ "\n", id, index);
     }
     return;
 #endif

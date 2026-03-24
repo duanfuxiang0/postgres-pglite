@@ -34,8 +34,8 @@ typedef enum pglite_state {
 } pglite_state;
 
 typedef enum pglite_value_kind {
-    PGLITE_VALUE_TEXT = 0,
-    PGLITE_VALUE_BINARY = 1
+    /* Native C API currently supports text values only. */
+    PGLITE_VALUE_TEXT = 0
 } pglite_value_kind;
 
 typedef int (*pglite_exec_callback)(
@@ -54,6 +54,11 @@ PGLITE_API pglite_state pglite_query(
     pglite_connection conn,
     const char *sql,
     pglite_result *out_result);
+PGLITE_API pglite_state pglite_query_ex(
+    pglite_connection conn,
+    const char *sql,
+    pglite_result *out_result,
+    char **out_error);
 
 PGLITE_API pglite_state pglite_exec(
     pglite_connection conn,
@@ -82,6 +87,7 @@ PGLITE_API int64_t pglite_result_row_count(pglite_result result);
 PGLITE_API int32_t pglite_result_column_count(pglite_result result);
 PGLITE_API const char *pglite_result_column_name(pglite_result result, int32_t column_index);
 PGLITE_API uint32_t pglite_result_column_type(pglite_result result, int32_t column_index);
+PGLITE_API const char *pglite_result_command_tag(pglite_result result);
 
 PGLITE_API bool pglite_value_is_null(
     pglite_result result,
@@ -116,5 +122,3 @@ PGLITE_API void pglite_free_error(char *error_message);
 #endif
 
 #endif /* PGLITE_H */
-
-

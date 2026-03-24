@@ -1079,7 +1079,9 @@ set_null_conf(void)
 static const char *
 choose_dsm_implementation(void)
 {
-#if defined(__PGLITE__)
+#if defined(PGLITE_NATIVE_BUILD)
+	return "mmap";
+#elif defined(__PGLITE__)
     return "posix";
 #endif
 #if defined(HAVE_SHM_OPEN) && !defined(__sun__)
@@ -1245,7 +1247,7 @@ test_specific_config_settings(int test_conns, int test_buffs)
 					  DEVNULL, DEVNULL);
 
 	fflush(NULL);
-	#if defined(__PGLITE__)
+	#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
 	// emscripten supports (some?) syscalls, but that's not actually what we want, because we want to remain inside the wasm sandbox
 	// so just return a dummy value until we decide how to handle syscalls.
 	// TODO: https://github.com/electric-sql/pglite/issues/798

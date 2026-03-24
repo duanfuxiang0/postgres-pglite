@@ -348,8 +348,8 @@ errstart(int elevel, const char *domain)
 	ErrorData  *edata;
 	bool		output_to_server;
 	bool		output_to_client = false;
-#if defined(__PGLITE__)
-#   warning "FIXME: error levels"
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
+#   warning "FIXME: error levels (wasm path)"
 #else
 	int			i;
 
@@ -591,10 +591,10 @@ errfinish(const char *filename, int lineno, const char *funcname)
 		 * FATAL termination.  The postmaster may or may not consider this
 		 * worthy of panic, depending on which subprocess returns it.
 		 */
-#if defined(__PGLITE__)
-        puts("# 600: proc_exit(FATAL) ignored\r\n");
-#else
+#if !defined(__PGLITE__) || defined(PGLITE_NATIVE_BUILD)
 		proc_exit(1);
+#else
+		puts("# 600: proc_exit(FATAL) ignored\r\n");
 #endif
 	}
 
@@ -608,7 +608,11 @@ errfinish(const char *filename, int lineno, const char *funcname)
 		 * children...
 		 */
 		fflush(NULL);
+#if defined(__PGLITE__) && defined(PGLITE_NATIVE_BUILD)
+		pglite_jump_for_panic();
+#else
 		abort();
+#endif
 	}
 
 	/*
